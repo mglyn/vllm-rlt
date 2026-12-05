@@ -58,6 +58,30 @@ if TYPE_CHECKING:
     from vllm.v1.structured_output import StructuredOutputManager
 
 logger = init_logger("vllm.rlt.loop_scheduler")
+_OUTPUT_HAS_NEW_LOGPROBS = "new_logprobs" in getattr(EngineCoreOutput, "__struct_fields__", ())
+
+
+def _pack_client_logprobs(
+    entries: list[tuple[int, LogprobsLists]],
+    num_outputs: int,
+) -> LogprobsLists:
+    import numpy as np
+
+    token_ids = [lp.logprob_token_ids for _, lp in entries]
+    logprobs = [lp.logprobs for _, lp in entries]
+    ranks = [lp.sampled_token_ranks for _, lp in entries]
+    starts: list[int] = []
+    cursor = 0
+    for output_idx, lp in entries:
+        starts.extend([cursor] * (output_idx + 1 - len(starts)))
+        cursor += len(lp.logprobs)
+    starts.extend([cursor] * (num_outputs - len(starts)))
+    return LogprobsLists(
+        np.concatenate(token_ids, axis=0),
+        np.concatenate(logprobs, axis=0),
+        np.concatenate(ranks, axis=0),
+        starts,
+    )
 
 
 class LoopScheduler(SchedulerInterface):
@@ -1092,6 +1116,7 @@ class LoopScheduler(SchedulerInterface):
             self._rejected_outputs_by_client,
             defaultdict(list),
         )
+        grouped_logprobs: dict[int, list[tuple[int, LogprobsLists]]] = defaultdict(list)
         token_rows = dict(zip(model_runner_output.req_ids, model_runner_output.sampled_token_ids))
         row_indices = (
             {request_id: i for i, request_id in enumerate(model_runner_output.req_ids)}
@@ -1197,7 +1222,7 @@ class LoopScheduler(SchedulerInterface):
                     else:
                         del state.spans[span.token_end]
                         self._discarded_states[span.request_id] = (span.token_end,)
-                self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+                self._commit_tokens(request, tokens, grouped, grouped_logprobs, logprobs=logprobs)
             lookahead = state.spans.get(span.token_end)
             if (
                 lookahead is not None
@@ -1208,13 +1233,16 @@ class LoopScheduler(SchedulerInterface):
             self._release_finished_request(state)
 
         clients = grouped.keys() | self._finished_req_ids_by_client.keys()
-        results = {
-            client: EngineCoreOutputs(
-                outputs=grouped.get(client, []),
+        results: dict[int, EngineCoreOutputs] = {}
+        for client in clients:
+            client_outputs = grouped.get(client, [])
+            eco = EngineCoreOutputs(
+                outputs=client_outputs,
                 finished_requests=self._finished_req_ids_by_client.get(client),
             )
-            for client in clients
-        }
+            if not _OUTPUT_HAS_NEW_LOGPROBS and (lp_entries := grouped_logprobs.get(client)):
+                eco.packed_logprobs = _pack_client_logprobs(lp_entries, len(client_outputs))
+            results[client] = eco
         self._finished_req_ids_by_client.clear()
         return results
 
@@ -1223,6 +1251,7 @@ class LoopScheduler(SchedulerInterface):
         request: LoopRequest,
         tokens: list[int],
         grouped: dict[int, list[EngineCoreOutput]],
+        grouped_logprobs: dict[int, list[tuple[int, LogprobsLists]]],
         *,
         logprobs: LogprobsLists | None,
     ) -> None:
@@ -1233,17 +1262,29 @@ class LoopScheduler(SchedulerInterface):
             accepted.append(token)
             if check_stop(request, self.max_model_len):
                 break
-        grouped[request.client_index].append(
-            EngineCoreOutput(
-                request.request_id,
-                accepted,
-                new_logprobs=(
-                    logprobs.slice_request(0, len(accepted)) if logprobs is not None else None
-                ),
-                finish_reason=request.get_finished_reason(),
-                stop_reason=request.stop_reason,
+        sliced = logprobs.slice_request(0, len(accepted)) if logprobs is not None else None
+        client_outputs = grouped[request.client_index]
+        if _OUTPUT_HAS_NEW_LOGPROBS:
+            client_outputs.append(
+                EngineCoreOutput(
+                    request.request_id,
+                    accepted,
+                    new_logprobs=sliced,  # type: ignore[call-arg]
+                    finish_reason=request.get_finished_reason(),
+                    stop_reason=request.stop_reason,
+                )
             )
-        )
+        else:
+            if sliced is not None:
+                grouped_logprobs[request.client_index].append((len(client_outputs), sliced))
+            client_outputs.append(
+                EngineCoreOutput(
+                    request.request_id,
+                    accepted,
+                    finish_reason=request.get_finished_reason(),
+                    stop_reason=request.stop_reason,
+                )
+            )
 
     def _resolve_output_placeholder(self, request: LoopRequest) -> None:
         pass
