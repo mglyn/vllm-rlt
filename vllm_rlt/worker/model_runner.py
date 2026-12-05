@@ -158,7 +158,12 @@ class LoopModelRunner(GPUModelRunner):
             self._block_draft_token_ids = torch.empty(
                 (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
             )
-        if self._prefill_pipeline or self._decode_pipeline or options.speculative_tokens > 1:
+        if (
+            self._prefill_pipeline
+            or self._decode_pipeline
+            or options.speculative_tokens > 1
+            or getattr(vllm_config.scheduler_config, "async_scheduling", False) is True
+        ):
             # MRv2 already uses its own write pool when admitting requests.
             # These pools rotate at most once per physical forward, matching
             # the lifetime tracked by _submit_forward.
@@ -235,6 +240,11 @@ class LoopModelRunner(GPUModelRunner):
             )
             slots.append(slot)
             positions.append(start)
+        if not hasattr(self, "_loop_position_slots"):
+            self._loop_position_slots = UvaBufferPool(
+                self.max_num_reqs, torch.int64, self._uva_capacity
+            )
+            self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
         req_states.num_computed_tokens.gpu.index_copy_(
             0,
             self._loop_position_slots.copy_to_uva(slots),
