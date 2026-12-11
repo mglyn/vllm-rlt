@@ -158,7 +158,17 @@ class LoopModelRunner(GPUModelRunner):
             self._block_draft_token_ids = torch.empty(
                 (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
             )
-        if self._prefill_pipeline or self._decode_pipeline or options.speculative_tokens > 1:
+        prefill_lookahead = (
+            layout.has_coda
+            and options.async_prefill_lookahead
+            and bool(vllm_config.scheduler_config.async_scheduling)
+        )
+        if (
+            self._prefill_pipeline
+            or self._decode_pipeline
+            or prefill_lookahead
+            or options.speculative_tokens > 1
+        ):
             # MRv2 already uses its own write pool when admitting requests.
             # These pools rotate at most once per physical forward, matching
             # the lifetime tracked by _submit_forward.
@@ -357,13 +367,21 @@ class LoopModelRunner(GPUModelRunner):
             )
             and self._supports_input_layout(scheduler_output.spans)
         )
-        merge_core = op is LoopOp.CORE and (
-            (ordinary_decode and not mixed_depth)
-            or (
-                contains_prefill
-                and self._prefill_pipeline
-                and partition_core
-                and self._supports_input_layout(scheduler_output.spans)
+        merge_core_by_depth = (
+            op is LoopOp.CORE
+            and not mixed_depth
+            and getattr(self.model, "rlt_merge_core_by_depth", False)
+        )
+        merge_core = merge_core_by_depth or (
+            op is LoopOp.CORE
+            and (
+                (ordinary_decode and not mixed_depth)
+                or (
+                    contains_prefill
+                    and self._prefill_pipeline
+                    and partition_core
+                    and self._supports_input_layout(scheduler_output.spans)
+                )
             )
         )
         if merge_core and mixed_prefill:
@@ -420,7 +438,7 @@ class LoopModelRunner(GPUModelRunner):
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
             step.merged_core = (
                 not compact_core
-                and merge_core
+                and (merge_core or core_samples)
                 and any(span.last_core != spans[0].last_core for span in spans[1:])
             )
             if ordinary_decode:
@@ -449,6 +467,11 @@ class LoopModelRunner(GPUModelRunner):
                         sample_result = super().sample_tokens(None)
                 finally:
                     loop_execution.reset(context)
+                if core_samples and len(groups) == 1 and not step.exit_depths:
+                    # The scheduler already knows the planned depths and can
+                    # read the native receipt without merging sampling rows.
+                    self._pending_loop_output = sample_result
+                    return None
                 self._collect_group_outputs(
                     sample_result, step, manual_coda, sampled, drafts, logprobs
                 )
@@ -514,12 +537,14 @@ class LoopModelRunner(GPUModelRunner):
     ) -> dict[ExecutionGroupKey, list[LoopSpan]]:
         groups: dict[ExecutionGroupKey, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
+        # Learned-gate decode reads a host receipt and keeps its own batch.
+        separate_prefill = core_samples and any(span.check_exit for span in spans)
         key: ExecutionGroupKey
         for span in spans:
             if compact_core or op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
-                key = span.request_id
+                key = span.depth, separate_prefill and span.prefill, False
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:

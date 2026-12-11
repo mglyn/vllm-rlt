@@ -257,7 +257,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                                 span.token_start
                             ] = state.slice_rows(row, row + 1)
                 else:
-                    state.store_rows(step.ordered_spans, step.draft_states_by_request)
+                    state.store_draft_rows(step.ordered_spans, step.draft_states_by_request)
             self._prepare_next_core_state(state, prelude_dests)
         self._save_batch_state(step, state, prepared)
         return state.stack[state.num_blocks]
@@ -657,7 +657,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             full_tau,
         )
         completed = blocks + sum(i % self.model.block_size == 0 for i in layers)
-        output = graphs.run(
+        output, _ = graphs.run(
             variant,
             step,
             compute,
@@ -670,6 +670,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             mode=mode,
             stack_input_blocks=blocks + 1,
             stack_output_blocks=0 if step.op is LoopOp.CODA else completed + 1,
+            positions_index=3,
         )
         return completed, output
 

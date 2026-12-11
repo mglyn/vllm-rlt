@@ -17,6 +17,11 @@ class LoopLayout:
     has_coda: bool
     variable_depth: bool
     early_exit: bool = False
+    self_speculation: bool = False
+    prefer_running_core: bool = False
+    full_input_admission: bool = False
+    async_core_lookahead: bool = False
+    unified_coda: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -24,12 +29,42 @@ class LoopLayout:
 
     @classmethod
     def from_model_config(cls, model_config) -> "LoopLayout":
+        from vllm_rlt.models.looped_qwen35.config import (
+            is_looped_qwen_model_config,
+            resolve_looped_qwen_num_passes,
+        )
+
+        if is_looped_qwen_model_config(model_config):
+            num_passes = resolve_looped_qwen_num_passes(model_config)
+            return cls(num_passes, True, True, num_passes > 1, unified_coda=True)
         text = model_config.hf_text_config
         if text.model_type == "ouro":
-            return cls(text.total_ut_steps, False, False, True, early_exit=True)
+            return cls(
+                text.total_ut_steps,
+                False,
+                False,
+                True,
+                early_exit=True,
+                prefer_running_core=True,
+                full_input_admission=True,
+                async_core_lookahead=True,
+            )
+        if text.model_type == "dory":
+            return cls(
+                text.n_recurrent_loops,
+                text.n_input_layers > 0,
+                text.n_output_layers > 0,
+                False,
+            )
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
-            return cls(text.num_loop_passes, True, True, loop["is_varloop"])
+            return cls(
+                text.num_loop_passes,
+                True,
+                True,
+                loop["is_varloop"],
+                self_speculation=True,
+            )
         raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
 
 

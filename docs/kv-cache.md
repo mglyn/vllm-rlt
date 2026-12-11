@@ -49,13 +49,26 @@ block hashes and allocates references when enabled. A provisional or
 partially executed entry does not publish cache state. Worker bookkeeping
 carries new and cached block IDs to MRv2.
 
+The terminal operation also publishes eligible blocks containing generated
+tokens. Publication extends through verified positions that ran every Core
+pass and stops before the first shallow decode position. The KV coordinator
+applies each group's alignment and retention rules to this committed prefix.
+For hybrid layouts, vLLM's `prefix_cache_retention_interval` also limits how
+far a prefix can be reused. Default sparse retention keeps only prompt
+boundaries in Inkling's sliding-window and short-convolution groups. Set the
+interval to `None` to retain generated boundaries in these groups and reuse
+prior answers. For layouts with a Mamba group, the scheduler publishes only
+prompt KV. When loops share one KV cache, a hit reproduces the chunking of
+the original decode rather than a single cold prefill.
+
 ## Ouro Early Exit
 
 Ouro evaluates the exit gate on decode. At the selected exit depth, the
 adapter uses that pass's K/V to backfill deeper caches that the token
-skipped. A request using an explicitly shortened fixed decode depth also
-needs the terminal pass's cache in deeper slots. This keeps future tokens
-that run deeper able to read a complete history.
+skipped. This keeps the history available for later tokens that run
+deeper. A fixed request budget uses the same depth for every subsequent
+decode token, so only the caches up to that depth receive the new K/V.
+Prefix caching publishes the full-depth prompt.
 [Ouro adapter](../vllm_rlt/models/ouro.py)
 
 ## Speculative Writes and Release
