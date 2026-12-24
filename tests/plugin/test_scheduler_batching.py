@@ -178,21 +178,21 @@ def test_c14_ouro_adaptive_receipt_controls_exit(batch_scheduler_factory):
     state = s._request_states["adaptive"]
     work = s._reserve_span(state, 1, [])
     work.next_depth = work.depth_limit - 1
-    assert view(s).core_stats.num_known_exit_spans == 0
+    assert not view(s).exits_by_coda
 
 
 def test_c17_async_submit_and_receipt_do_not_duplicate_work(batch_scheduler_factory):
     s = batch_scheduler_factory(async_scheduling=True)
     req = seed(s, "one", PRE, 3).request
     pre = s.schedule()
-    assert view(s).core_stats == QueueStats(3, 1, 0, 0, 1)
+    assert view(s).core_stats == QueueStats(3, 1, 1)
     first = s.schedule()
     before = view(s).core_by_depth[1].stats
-    assert before == QueueStats(3, 1, 0, 0, 2)
+    assert before == QueueStats(3, 1, 2)
     complete(s, pre)
     assert view(s).core_by_depth[1].stats == before
     second, third = s.schedule(), s.schedule()
-    assert view(s).coda.stats == QueueStats(3, 1, 0, 0, 4)
+    assert view(s).coda.stats == QueueStats(3, 1, 4)
     coda = s.schedule()
     assert not s.schedule().spans
     for plan in (first, second, third, coda):
@@ -356,3 +356,63 @@ def test_uniform_batch_bypasses_builder_in_request_order(
 
     monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
     assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]
+
+
+def test_core_block_groups_do_not_falsely_fill_same_depth_core(batch_scheduler_factory):
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.state import _SpeculativeBlock
+
+    sb = batch_scheduler_factory(
+        tokens=8, slots=4, speculate=True, additional_config={"rlt_speculative_tokens": 4}
+    )
+    seed(sb, "ordinary", CORE, 4, depth=1)
+    b_work = next(iter(seed(sb, "block", CORE, 4, depth=1).spans.values()))
+    b_work.speculative_block = _SpeculativeBlock(token_start=b_work.token_start, token_count=4)
+    builder = LoopBatchBuilder(sb, view(sb), sb._prefill_capacity())
+    assert list(builder.candidates(Op.SAME_DEPTH_CORE_FULL)) == []
+
+
+def test_post_reservation_revalidation_still_rolls_back_shortened_prefix_hit(
+    batch_scheduler_factory, monkeypatch
+):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    s = batch_scheduler_factory(ouro=True, prefix=True, tokens=8, slots=4, block_size=4)
+    prompt = [1, 2, 3, 4, 5, 6, 7, 8]
+    s.add_request(request("warm", prompt=prompt, max_tokens=1, block_hasher=hasher))
+    for _ in range(4):
+        complete(s, s.schedule())
+
+    revalidations: list[Op] = []
+    orig = LoopBatchBuilder.is_candidate_valid
+    monkeypatch.setattr(
+        LoopBatchBuilder,
+        "is_candidate_valid",
+        lambda self, op, cand, work: (revalidations.append(op), orig(self, op, cand, work))[1],
+    )
+    s.add_request(
+        request("hit", prompt=prompt[:4] + [9, 10, 11, 12], max_tokens=1, block_hasher=hasher)
+    )
+    assert dispatch(s, Op.CORE_BEST_EFFORT).num_scheduled_tokens == {"hit": 4}
+    assert revalidations == [Op.SAME_DEPTH_CORE_FULL]
+
+    # Exact-size entries skip revalidation; CROSS_DEPTH_CORE_FULL yields only multi-depth batches.
+    s_clean = batch_scheduler_factory(ouro=True, tokens=8, slots=4)
+    for i in range(4):
+        s_clean.add_request(request(f"n{i}", prompt=[1, 2], max_tokens=1))
+    revalidations.clear()
+    assert sum(dispatch(s_clean, Op.SAME_DEPTH_CORE_FULL).num_scheduled_tokens.values()) == 8
+    assert revalidations == []
+
+    s_same = batch_scheduler_factory(tokens=8, slots=2)
+    seed(s_same, "a0", CORE, 4, depth=0)
+    seed(s_same, "a1", CORE, 4, depth=0)
+    seed(s_same, "b1", CORE, 1, depth=1, decode=True)
+    b_same = LoopBatchBuilder(s_same, view(s_same), s_same._prefill_capacity())
+    cands = list(b_same.candidates(Op.CROSS_DEPTH_CORE_FULL))
+    assert cands and all(len({i.depth for i in c.batch_work}) > 1 for c in cands)

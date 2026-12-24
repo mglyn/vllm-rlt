@@ -17,7 +17,10 @@ from vllm.v1.worker.utils import groups_with_metadata_builders
 from vllm_rlt.core.loop_types import LoopLayout
 from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
 from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache
-from vllm_rlt.models.inkling2.metadata import configure_metadata_builders, sconv_sequence_metadata
+from vllm_rlt.models.inkling2.metadata import (
+    configure_metadata_builders,
+    step_metadata_cache,
+)
 from vllm_rlt.worker.loop_execution import (
     LoopExecution,
     loop_execution,
@@ -43,6 +46,19 @@ class LoopInklingModelState(DefaultModelState):
     """Prepare per-operation state while preserving MRv2 buffer ownership."""
 
     _packed_loop_cache: PackedInklingCache | None = None
+
+    def supports_tp_graph_padding(self, runner: LoopModelRunner) -> bool:
+        from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
+        from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
+
+        # Each pass must own its KV. These builders mask padded slots and
+        # provide the live attention and fixed short-conv views for replay.
+        text = self.vllm_config.model_config.hf_text_config
+        backends = {g.backend for groups in runner.attn_groups for g in groups}
+        return not text.loop_share_cache and backends == {
+            Inkling2AttentionBackend,
+            InklingSconvBackend,
+        }
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
@@ -126,8 +142,9 @@ class LoopInklingModelState(DefaultModelState):
                 self._bound_attn_groups = attn_groups
 
             # MRv2 already shares query geometry across KV groups. Compute the
-            # short-conv row map once, keeping each group's own KV slots and table.
-            sequence_cache = sconv_sequence_metadata.set({} if ubatch_idx == 0 else None)
+            # short-conv row map and relative-attention split once, keeping each
+            # group's own KV slots and block table.
+            cache_token = step_metadata_cache.set({} if ubatch_idx == 0 else None)
             try:
                 metadata = super(LoopInklingModelState, self).prepare_attn(
                     input_batch,
@@ -141,7 +158,7 @@ class LoopInklingModelState(DefaultModelState):
                     model_specific_attn_metadata,
                 )
             finally:
-                sconv_sequence_metadata.reset(sequence_cache)
+                step_metadata_cache.reset(cache_token)
             if step is not None and step.packed_core:
                 cache = self._packed_loop_cache
                 assert cache is not None

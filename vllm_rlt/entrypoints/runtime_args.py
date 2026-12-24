@@ -6,7 +6,8 @@ from vllm_rlt.config import LoopRuntimeConfig
 
 _BOOL_OPTIONS = {
     "trace-steps": "Log loop steps and Ouro's committed depths.",
-    "self-speculation": "Enable Inkling greedy self-speculation.",
+    "self-speculation": "Enable self-speculation (Ouro requires Block mode).",
+    "piggyback-draft-coda": "Piggyback Inkling draft CODA onto ready target CODA batches.",
 }
 
 
@@ -19,6 +20,14 @@ def add_runtime_args(parser: ArgumentParser) -> None:
         type=int,
         help="Maximum drafts per block. Default: one candidate.",
     )
+
+
+def _default_worker_cls() -> str:
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type == "npu":
+        return "vllm_rlt.worker.npu_worker.LoopNPUWorker"
+    return "vllm_rlt.worker.gpu_worker.LoopWorker"
 
 
 def apply_runtime_args(args: Namespace) -> None:
@@ -37,4 +46,4 @@ def apply_runtime_args(args: Namespace) -> None:
             else "vllm_rlt.core.scheduler.LoopScheduler"
         )
     if args.worker_cls == "auto":
-        args.worker_cls = "vllm_rlt.worker.gpu_worker.LoopWorker"
+        args.worker_cls = _default_worker_cls()

@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib.metadata import entry_points
 
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
@@ -16,8 +17,13 @@ class LoopRuntimeConfig:
     trace_steps: bool = False
     self_speculation: bool = False
     speculative_tokens: int = 1
+    piggyback_draft_coda: bool = False
 
     # Internal execution choices. The public parser accepts only the settings above.
+    # Above 8 active sequences H20e decode bandwidth saturates; cap piggyback overhead.
+    piggyback_max_active_seqs: int = 8
+    # Kept below self-speculation scheduler_aging_steps=4 so solo verify coalesces safely.
+    piggyback_verify_coalesce_steps: int = 3
     prefill_window: int | None = None
     decode_pipeline: bool = False
     async_prefill_lookahead: bool = True
@@ -32,9 +38,13 @@ class LoopRuntimeConfig:
     scheduler_enable_decode_reservation: bool = True
     scheduler_aging_steps: int = 16
 
+    @property
+    def block_speculation(self) -> bool:
+        return self.self_speculation and (self.speculative_tokens > 1 or self.piggyback_draft_coda)
+
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
-        trace_steps = self_speculation = False
+        trace_steps = self_speculation = piggyback_draft_coda = False
         speculative_tokens = 1
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
@@ -43,24 +53,55 @@ class LoopRuntimeConfig:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
-            elif key in ("rlt_trace_steps", "rlt_self_speculation"):
+            elif key in ("rlt_trace_steps", "rlt_self_speculation", "rlt_piggyback_draft_coda"):
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be a boolean")
                 if key == "rlt_trace_steps":
                     trace_steps = value
-                else:
+                elif key == "rlt_self_speculation":
                     self_speculation = value
+                else:
+                    piggyback_draft_coda = value
             else:
                 raise ValueError(f"Unknown RLT runtime option {key!r}")
         if speculative_tokens > 1 and not self_speculation:
             raise ValueError("rlt_speculative_tokens > 1 requires self-speculation in block mode")
+        if piggyback_draft_coda and not self_speculation:
+            raise ValueError("rlt_piggyback_draft_coda requires rlt_self_speculation=True")
+        if piggyback_draft_coda and speculative_tokens != 1:
+            raise ValueError("rlt_piggyback_draft_coda currently requires rlt_speculative_tokens=1")
         return cls(
             trace_steps=trace_steps,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
-            async_prefill_lookahead=not self_speculation,
+            piggyback_draft_coda=piggyback_draft_coda,
+            async_prefill_lookahead=not self_speculation or speculative_tokens > 1,
             scheduler_aging_steps=4 if self_speculation else 16,
         )
+
+
+def block_speculation_plugins() -> tuple[str, ...]:
+    return tuple(plugin.name for plugin in entry_points(group="vllm.logits_processors"))
+
+
+def supports_block_speculation(config, options: LoopRuntimeConfig) -> bool:
+    if not options.self_speculation or options.decode_pipeline:
+        return False
+    model = config.model_config
+    parallel = config.parallel_config
+    return (
+        parallel.tensor_parallel_size == 1
+        and getattr(parallel, "pipeline_parallel_size", 1) == 1
+        and getattr(parallel, "data_parallel_size", 1) == 1
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and getattr(parallel, "decode_context_parallel_size", 1) == 1
+        and config.kv_transfer_config is None
+        and config.lora_config is None
+        and config.speculative_config is None
+        and not getattr(model, "logits_processors", None)
+        and not getattr(model.hf_text_config, "loop_share_cache", False)
+        and not block_speculation_plugins()
+    )
 
 
 def supports_prefill_pipeline(config, options):
@@ -71,7 +112,7 @@ def supports_prefill_pipeline(config, options):
         hasattr(text, "num_loop_passes")
         and not getattr(text, "loop_share_cache", False)
         and not options.decode_pipeline
-        and (not options.self_speculation or options.speculative_tokens > 1)
+        and (not options.self_speculation or options.block_speculation)
         and config.kv_transfer_config is None
         and config.lora_config is None
         and config.speculative_config is None

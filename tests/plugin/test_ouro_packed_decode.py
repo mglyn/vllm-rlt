@@ -1,12 +1,13 @@
 """Focused CPU tests for Ouro Cross-Depth Batching (packed decode)."""
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
-from tests.plugin._scheduler_helpers import CORE, complete, request, seed
+from tests.plugin._scheduler_helpers import CORE, aborted, complete, request, seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
@@ -366,6 +367,54 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     assert yielded_packs == [["w_full"]]
 
 
+def test_ouro_packed_decode_running_prefill_blocks_waiter_preemption(batch_scheduler_factory):
+    # 1. Under FCFS, an aged waiter must not interrupt an already-running mid-pass prefill via
+    #    AGING_SUBMIT; once the running prefill finishes, the aged waiter is promoted normally.
+    s = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=16))
+    seed(s, "d0", CORE, 1, depth=0, decode=True, loops=2)
+    seed(s, "d1", CORE, 1, depth=1, decode=True, loops=3)
+    seed(s, "p_run", CORE, 4, depth=2, decode=False, loops=4)
+    s.add_request(request("w_aged", prompt=[1, 2, 3, 4], max_tokens=4))
+    s._request_states["w_aged"].ready_since_dispatch = (
+        s._num_dispatches - s.options.scheduler_aging_steps
+    )
+    out2 = s.schedule()
+    assert s.last_selected_op is Op.CORE_BEST_EFFORT
+    assert "p_run" in {sp.request_id for sp in out2.spans}
+    assert "w_aged" not in {sp.request_id for sp in out2.spans}
+    complete(s, out2)
+    out3 = s.schedule()
+    assert "p_run" in {sp.request_id for sp in out3.spans}
+    assert "w_aged" not in {sp.request_id for sp in out3.spans}
+    complete(s, out3)
+    out_w = s.schedule()
+    assert s.last_selected_op is Op.AGING_SUBMIT
+    assert "w_aged" in {sp.request_id for sp in out_w.spans}
+
+    # 2. When a running prefill cannot fit in the remaining token budget at its depth, FCFS
+    #    prefill fallback must not hand priority to a fresh waiter instead of packed decodes.
+    s_fb = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    seed(s_fb, "d0", CORE, 1, depth=1, decode=True, loops=2)
+    seed(s_fb, "d1", CORE, 1, depth=1, decode=True, loops=3)
+    seed(s_fb, "d2", CORE, 1, depth=3, decode=True, loops=4)
+    seed(s_fb, "p_big", CORE, 7, depth=1, decode=False, loops=4)
+    s_fb.add_request(request("w_new", prompt=[1, 2], max_tokens=4))
+    out_fb = s_fb.schedule()
+    assert s_fb.last_selected_op is Op.CORE_BEST_EFFORT
+    assert {sp.request_id for sp in out_fb.spans} == {"d0", "d1", "d2"}
+
+    # 3. Priority mode keeps existing preemption behavior (higher-priority waiter still wins).
+    s_prio = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=8, tokens=16, policy="priority")
+    )
+    seed(s_prio, "d0", CORE, 1, depth=0, decode=True, loops=2, priority=10)
+    seed(s_prio, "d2", CORE, 1, depth=2, decode=True, loops=4, priority=10)
+    seed(s_prio, "p_low", CORE, 4, depth=2, decode=False, loops=4, priority=10)
+    s_prio.add_request(request("w_hi", prompt=[1, 2], max_tokens=4, priority=-10))
+    out_prio = s_prio.schedule()
+    assert "w_hi" in {sp.request_id for sp in out_prio.spans}
+
+
 @pytest.mark.parametrize(
     ("mode", "packed", "expected"),
     [("PIECEWISE", True, 2), ("PIECEWISE", False, 64), ("FULL_AND_PIECEWISE", True, 4)],
@@ -381,7 +430,11 @@ def test_ouro_decode_pads_only_for_replayable_modes(mode, packed, expected):
     graphs.mode = CUDAGraphMode[mode]
     graphs.piecewise_sizes = (1, 64)
     graphs.full_decode_sizes = (1, 4)
-    runner = SimpleNamespace(_loop_cudagraph_manager=graphs)
+    runner = SimpleNamespace(
+        _loop_cudagraph_manager=graphs,
+        dp_size=1,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
     spans = (LoopSpan("a", 8, 1, 0), LoopSpan("b", 12, 1, int(packed)))
     step = LoopExecution(LoopOp.CORE, spans, {}, {})
     step.packed_core = packed
@@ -419,9 +472,10 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
     )
 
     def execute(step, ids, positions, meta, thresholds, *args):
-        assert meta.shape == (2, 2)
+        assert meta.shape == (3, 2)
+        assert meta[2].tolist() == [int(s.last_core) for s in step.ordered_spans]
         assert thresholds.data_ptr() == packed._ring.no_exit_thresholds.data_ptr()
-        return torch.empty(2, 4), None  # No device mask can be read back.
+        return torch.empty(2, 4), None, None  # No device mask can be read back.
 
     monkeypatch.setattr(packed, "_execute", execute)
     packed.run(step, torch.tensor([1, 2]), torch.tensor([8, 5]))
@@ -443,7 +497,14 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
     assert "min_gate" in early_step.states_by_request
 
 
-def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
+@dataclass
+class _FakeRoutedMeta:
+    depths: torch.Tensor
+    slot_mapping: torch.Tensor
+    seq_lens: torch.Tensor
+
+
+def _make_fake_packed_ouro(monkeypatch, *, max_num_reqs=6, slot_mapping=None, seq_lens=None):
     pytest.importorskip("vllm")
     from vllm_rlt.models import ouro, ouro_packed
 
@@ -453,6 +514,7 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
     class _FakeLayer:
         def __init__(self):
             self.calls = 0
+            self.observed: list[tuple[list[int], list[int], list[int]]] = []
             self.self_attn = SimpleNamespace(
                 attn=SimpleNamespace(layer_name="l0.d0", kv_cache=shared_kv[0:3], impl=None)
             )
@@ -466,17 +528,19 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
         def __call__(self, positions, hidden_states, residual, depth, *, packed=None):
             self.calls += 1
             if packed is not None:
-                _view, metadata = packed
-                return hidden_states + (metadata.depths + 1).unsqueeze(-1).float() * 10.0, residual
+                _view, meta = packed
+                self.observed.append(
+                    (positions.tolist(), meta.slot_mapping.tolist(), meta.seq_lens.tolist())
+                )
+                return hidden_states + (meta.depths + 1).unsqueeze(-1).float() * 10.0, residual
             return hidden_states + (depth + 1) * 10.0, residual, hidden_states, hidden_states
 
     fake_layer = _FakeLayer()
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4, hidden_size=hidden_size)
-    model.packed_decode = ouro_packed.OuroPackedDecode(model, max_num_reqs=6)
+    model.packed_decode = ouro_packed.OuroPackedDecode(model, max_num_reqs=max_num_reqs)
     model.model = SimpleNamespace(
-        # Quantized embeddings expose params_dtype without a dense .weight tensor.
         embed_tokens=SimpleNamespace(params_dtype=torch.float32),
         embed_input_ids=lambda ids: (ids.float() + 1.0).unsqueeze(-1).expand(-1, hidden_size),
         layers=[fake_layer],
@@ -495,8 +559,22 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
     monkeypatch.setattr(
         ouro_packed,
         "route_kv_pages",
-        lambda view, entries, depths, *args, **kwargs: SimpleNamespace(depths=depths),
+        lambda view, entries, depths, *args, **kwargs: _FakeRoutedMeta(
+            depths=depths,
+            slot_mapping=torch.zeros_like(depths)
+            if slot_mapping is None
+            else torch.tensor(slot_mapping, dtype=torch.int64),
+            seq_lens=torch.ones_like(depths)
+            if seq_lens is None
+            else torch.tensor(seq_lens, dtype=torch.int32),
+        ),
     )
+    return model, fake_layer, ouro_packed
+
+
+def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
+    hidden_size = 4
+    model, fake_layer, _ = _make_fake_packed_ouro(monkeypatch)
 
     assert model.can_pack_decode([[SimpleNamespace(layer_names=[f"l0.d{d}" for d in range(4)])]])
     assert not model.can_pack_decode(
@@ -554,6 +632,52 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
     assert fake_layer.calls == 3
 
 
+def test_ouro_packed_decode_async_adaptive_gpu_masking_and_slot_reset(monkeypatch):
+    model, fake_layer, ouro_packed = _make_fake_packed_ouro(
+        monkeypatch, max_num_reqs=4, slot_mapping=[10, 20], seq_lens=[7, 8]
+    )
+    packed = model.packed_decode
+    states: dict[str, dict[int, object]] = {}
+
+    def _sp(rid, pos, d, th, **kw):
+        return LoopSpan(rid, pos, 1, d, exit_threshold=th, min_loops=1, **kw)
+
+    def _run(spans, ids, positions):
+        step = LoopExecution(LoopOp.CORE, spans, states, {})
+        step.ordered_spans, step.packed_core, step.async_adaptive_gate = spans, True, True
+        step.prepared_batch = SimpleNamespace(
+            row_keys=[(s.request_id, i) for i, s in enumerate(spans)]
+        )
+        ctx = loop_execution.set(step)
+        try:
+            model(torch.tensor(ids), torch.tensor(positions))
+        finally:
+            loop_execution.reset(ctx)
+        return step
+
+    # Pass 1 (d=0): r0 exits on GPU (0.5 >= 0.4), r1 continues (0.5 < 0.6).
+    s0 = _run((_sp("r0", 5, 0, 0.4), _sp("r1", 6, 0, 0.6)), [1, 2], [5, 6])
+    assert s0.exit_depths == {} and s0.terminal_mask_gpu.tolist() == [True, False]
+    saved = packed._slot_hidden[0].clone(), packed._slot_survival[0].clone()
+
+    # Pass 2: superseded r0 (even with last_core=True) is masked; r1 exits at d=1 (0.75 >= 0.6).
+    s1 = _run(
+        (_sp("r0", 5, 3, 0.4, last_core=True, sample=True), _sp("r1", 6, 1, 0.6)), [1, 2], [5, 6]
+    )
+    assert fake_layer.observed[-1] == ([0, 6], [-1, 20], [1, 8])
+    assert torch.equal(packed._slot_hidden[0], saved[0])
+    assert torch.equal(packed._slot_survival[0], saved[1])
+    assert s1.terminal_mask_gpu.tolist() == [False, True]
+
+    # Pass 3: d=0 next token prunes stale pos & resets exit flag; same-depth migration also resets.
+    states["r0"][4] = ouro_packed._OuroState(hidden_states=None, slot=0)
+    states["r1"][7] = ouro_packed._OuroState(torch.ones((1, 4)), torch.tensor(0.8))
+    s2 = _run((_sp("r0", 6, 0, 0.9), _sp("r1", 7, 1, 0.9)), [3, 4], [6, 7])
+    assert fake_layer.observed[-1] == ([6, 7], [10, 20], [7, 8])
+    assert 4 not in states["r0"] and s2.terminal_mask_gpu.tolist() == [False, False]
+    assert packed._slot_exited[:2].tolist() == [False, False]
+
+
 def test_packed_decode_non_contiguous_sampling():
     pytest.importorskip("vllm")
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -609,3 +733,133 @@ def test_packed_decode_non_contiguous_sampling():
     assert sampled.idx_mapping.tolist() == [20, 40]
     assert sampled.expanded_idx_mapping is sampled.idx_mapping
     assert sampled.input_ids[sampled.logits_indices].tolist() == [101, 103]
+
+
+def test_ouro_prefill_window_guard_and_aging_precedence(batch_scheduler_factory):
+    # Narrow in-flight prefill window (24 < chunk 32): ordinary waiters defer cleanly, while
+    # AGING_SUBMIT takes precedence once a waiter reaches scheduler_aging_steps.
+    def _window_24(decodes, waiters, *, policy="fcfs"):
+        sw = _enable_packed(
+            batch_scheduler_factory(
+                ouro=True,
+                slots=8,
+                tokens=32,
+                async_scheduling=True,
+                prefill_window=128,
+                policy=policy,
+            )
+        )
+        seed(
+            sw,
+            "p_if",
+            CORE,
+            32,
+            depth=3,
+            decode=False,
+            prompt=list(range(32)),
+            max_tokens=1,
+            loops=4,
+        )
+        out_if = sw.schedule()
+        assert sw._prefill_capacity() == 24
+        for rid, depth, loops in decodes:
+            seed(sw, rid, CORE, 1, depth=depth, decode=True, loops=loops)
+        for rid, n in waiters:
+            sw.add_request(request(rid, prompt=list(range(n)), max_tokens=4))
+        return sw, out_if
+
+    # 1. Cross-depth: aggregate waiting demand is capped by shared prefill_capacity (24 < 32),
+    #    both orders keep all 5 decodes together, and refill to 32 admits prefill.
+    five_decodes = (("d0a", 0, 2), ("d0b", 0, 4), ("d1a", 1, 2), ("d1b", 1, 4), ("d2", 2, 4))
+    for waiters in ((("P", 128), ("Q", 8)), (("Q", 8), ("P", 128))):
+        s_agg, out_if = _window_24(five_decodes, waiters)
+        out_agg = s_agg.schedule()
+        assert set(out_agg.num_scheduled_tokens) == {"d0a", "d0b", "d1a", "d1b", "d2"}
+        complete(s_agg, out_if)
+        s_agg.finish_requests(["p_if"], aborted())
+        complete(s_agg, out_agg)
+        assert any(sp.prefill for sp in s_agg.schedule().spans)
+
+    # 2. Aging precedence: at age 15 P stays deferred; at age 16 both FCFS and priority admit P(24)
+    #    via AGING_SUBMIT (and same-depth FCFS also admits aged P(24)).
+    for policy in ("fcfs", "priority"):
+        s_wait, _ = _window_24(five_decodes, (("P", 128),), policy=policy)
+        age = s_wait.options.scheduler_aging_steps
+        s_wait._num_dispatches = age - 1
+        s_wait._request_states["P"].ready_since_dispatch = 0
+        assert set(s_wait.schedule().num_scheduled_tokens) == {"d0a", "d0b", "d1a", "d1b", "d2"}
+
+        s_aged, _ = _window_24(five_decodes, (("P", 128),), policy=policy)
+        s_aged._num_dispatches = age
+        s_aged._request_states["P"].ready_since_dispatch = 0
+        out_aged = s_aged.schedule()
+        assert s_aged.last_selected_op is Op.AGING_SUBMIT
+        assert out_aged.num_scheduled_tokens["P"] == 24
+
+    # 3. Same-depth FCFS enforces the window in arrival order without slicing a following waiter,
+    #    while an aged waiter still overrides the window guard via AGING_SUBMIT.
+    two_d0 = (("d0", 0, 2), ("d1", 0, 4))
+    for waiters, expected in (
+        ((("P", 128), ("Q", 8)), {"d0": 1, "d1": 1}),
+        ((("Q", 8), ("P", 128)), {"d0": 1, "d1": 1, "Q": 8}),
+        ((("Q1", 8), ("Q2", 16)), {"d0": 1, "d1": 1, "Q1": 8, "Q2": 16}),
+    ):
+        s_fcfs, _ = _window_24(two_d0, waiters)
+        assert s_fcfs.schedule().num_scheduled_tokens == expected
+
+    s_d0_aged, _ = _window_24(two_d0, (("P", 128),))
+    s_d0_aged._num_dispatches = s_d0_aged.options.scheduler_aging_steps
+    s_d0_aged._request_states["P"].ready_since_dispatch = 0
+    out_d0_aged = s_d0_aged.schedule()
+    assert s_d0_aged.last_selected_op is Op.AGING_SUBMIT
+    assert out_d0_aged.num_scheduled_tokens["P"] == 24
+
+    # Same-depth depth-1 hetero decodes still admit aged P via AGING_SUBMIT both when narrow (24)
+    # and once the window has fully recovered (32, guard_waiter_window off).
+    two_d1 = (("A", 1, 2), ("B", 1, 4))
+    s_d1_narrow, _ = _window_24(two_d1, (("P", 128),))
+    s_d1_narrow._num_dispatches = s_d1_narrow.options.scheduler_aging_steps
+    s_d1_narrow._request_states["P"].ready_since_dispatch = 0
+    out_d1_narrow = s_d1_narrow.schedule()
+    assert s_d1_narrow.last_selected_op is Op.AGING_SUBMIT
+    assert out_d1_narrow.num_scheduled_tokens["P"] == 24
+
+    s_d1_full = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=8, tokens=32, async_scheduling=True, prefill_window=128
+        )
+    )
+    for rid, depth, loops in two_d1:
+        seed(s_d1_full, rid, CORE, 1, depth=depth, decode=True, loops=loops)
+    s_d1_full.add_request(request("P", prompt=list(range(128)), max_tokens=4))
+    s_d1_full._num_dispatches = s_d1_full.options.scheduler_aging_steps
+    s_d1_full._request_states["P"].ready_since_dispatch = 0
+    out_d1_full = s_d1_full.schedule()
+    assert s_d1_full.last_selected_op is Op.AGING_SUBMIT
+    assert out_d1_full.num_scheduled_tokens["P"] == 32
+
+
+def test_ouro_kv_blocked_waiter_falls_back_to_packed_decode_and_reserves_inflight_blocks(
+    batch_scheduler_factory,
+):
+    # 1. KV-blocked waiter falls back to full packed cross-depth decode instead of depth-0-only.
+    s = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=8, tokens=32, max_model_len=256, num_kv_blocks=6)
+    )
+    seed(s, "d0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=20)
+    seed(s, "d1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=20)
+    s.add_request(request("w_huge", prompt=list(range(96)), max_tokens=4))
+    assert {sp.request_id: sp.depth for sp in s.schedule().spans} == {"d0": 0, "d1": 1}
+
+    # 2. In-flight chunked prefill reserves blocks: p1 (4b) blocks p2 (3b), allows p3 (2b).
+    s2 = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=8, tokens=32, long_prefill_token_threshold=8, num_kv_blocks=7
+        )
+    )
+    for rid, n in (("p1", 16), ("p2", 12)):
+        s2.add_request(request(rid, prompt=list(range(n)), max_tokens=4))
+    assert s2.schedule().num_scheduled_tokens == {"p1": 8}
+    s2.finish_requests(["p2"], aborted())
+    s2.add_request(request("p3", prompt=list(range(8)), max_tokens=4))
+    assert s2.schedule().num_scheduled_tokens == {"p3": 8}

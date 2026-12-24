@@ -233,6 +233,56 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     assert calls == ["inputs", "block tables", "builder"] * 3
 
 
+def test_prepared_hit_preserves_input_order_and_contiguous_prefill_chunks(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "prepare_inputs",
+        lambda self, output, state, *args: SimpleNamespace(req_ids=state.req_ids),
+    )
+    runner = _make_runner()
+    runner._loop_cudagraph_manager = None
+    runner._decode_pipeline = False
+    runner.model = object()
+    runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
+    runner.dcp_size = 1
+    runner.req_states = SimpleNamespace(num_computed_tokens_np=[8, 0])
+    batch = SimpleNamespace(
+        req_ids=["decode", "prefill"],
+        idx_mapping_np=[0, 1],
+        num_scheduled_tokens=[1, 7],
+        is_prefilling_np=[False, True],
+        has_prefill=True,
+        num_draft_tokens_np=None,
+    )
+    descriptor = object()
+    decode = LoopSpan("decode", 8, 1, 0)
+    chunk0 = LoopSpan("prefill", 0, 3, 0, prefill=True)
+    chunk1 = LoopSpan("prefill", 3, 4, 0, prefill=True)
+
+    def run(op, spans, *, explicit=False):
+        step = LoopExecution(op, spans, {}, {})
+        step.explicit_positions = explicit
+        token = loop_execution.set(step)
+        try:
+            return runner.prepare_inputs(None, batch, descriptor, 0), step.ordered_spans
+        finally:
+            loop_execution.reset(token)
+
+    first, ordered = run(LoopOp.PRELUDE, (chunk0, decode, chunk1), explicit=True)
+    assert ordered == (decode, chunk0, chunk1)
+    second, hit_ordered = run(LoopOp.PRELUDE, (chunk0, decode, chunk1), explicit=True)
+    assert second is first and hit_ordered == (decode, chunk0, chunk1)
+
+    single = LoopSpan("prefill", 0, 7, 0, prefill=True)
+    third, single_ordered = run(LoopOp.CORE, (single, decode), explicit=True)
+    assert third is first and single_ordered == (decode, single)
+
+
 @pytest.mark.parametrize(("rows", "expected"), ((1, 1), (3, 4), (15, 16), (16, 16), (17, None)))
 def test_decode_padding_chooses_smallest_captured_bucket(rows, expected):
     pytest.importorskip("vllm")
@@ -241,7 +291,7 @@ def test_decode_padding_chooses_smallest_captured_bucket(rows, expected):
     graphs = object.__new__(LoopCudaGraphManager)
     graphs.full_decode_sizes = (1, 2, 4, 8, 16)
 
-    assert graphs.padded_decode_size(rows) == expected
+    assert graphs.get_padded_num_reqs(rows) == expected
 
 
 def test_graph_input_layout_ignores_only_singleton_strides():
@@ -295,13 +345,17 @@ def test_explicit_position_update_preserves_mrv2_admission_staging(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("explicit_positions", "prefill", "draft_op"),
+    ("explicit_positions", "prefill", "draft_op", "tp"),
     (
-        (False, True, None),
-        (True, True, None),
-        (True, False, None),
-        (False, False, LoopOp.CORE),
-        (False, False, LoopOp.CODA),
+        (False, True, None, 1),
+        (True, True, None, 1),
+        (True, False, None, 1),
+        (False, False, LoopOp.CORE, 1),
+        (False, False, LoopOp.CODA, 1),
+        (False, False, None, 2),
+        (False, False, None, 4),
+        (False, True, None, 2),
+        (False, True, None, 4),
     ),
 )
 def test_graph_padding_preserves_actual_token_positions(
@@ -309,6 +363,7 @@ def test_graph_padding_preserves_actual_token_positions(
     explicit_positions,
     prefill,
     draft_op,
+    tp,
 ):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
@@ -321,12 +376,14 @@ def test_graph_padding_preserves_actual_token_positions(
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     runner = _make_runner()
-    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=tp, data_parallel_size=1)
     runner._decode_pipeline = False
     runner.model = object()
     runner.fast_prefill = runner.pcp_manager = runner.ubatch_runner = runner.speculator = None
     runner.dcp_size = 1
     runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    runner._loop_input_builder.tp_graph_padding = tp > 1
+    runner._loop_input_builder.self_speculation = draft_op is not None
     runner._loop_cudagraph_manager.mode = CUDAGraphMode.FULL_AND_PIECEWISE
     runner._loop_cudagraph_manager.piecewise_sizes = (8, 16, 32)
     runner._loop_cudagraph_manager.full_decode_sizes = (1, 2, 4)
@@ -443,15 +500,32 @@ def test_prepared_decode_slots_reuse_native_block_tables(monkeypatch):
     assert len(calls) == 1
 
 
+def _inkling_attn_builder(**overrides):
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
+
+    builder = object.__new__(Inkling2AttentionMetadataBuilder)
+    builder.__dict__.update(
+        {
+            "aot_schedule": True,
+            "dcp_world_size": 1,
+            "rswa_window": None,
+            "reorder_batch_threshold": 1,
+            "use_full_cuda_graph": False,
+            "max_num_splits": 0,
+            "max_cudagraph_size": None,
+            **overrides,
+        }
+    )
+    return builder
+
+
 def test_inkling_metadata_disables_only_its_unused_flash_attention_schedule(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
     from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
 
-    relative = object.__new__(Inkling2AttentionMetadataBuilder)
-    relative.aot_schedule = True
+    relative = _inkling_attn_builder()
     other = SimpleNamespace(aot_schedule=True)
     groups = [[SimpleNamespace(metadata_builders=[relative, other])]]
     seen = []
@@ -477,7 +551,7 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
 
     from vllm_rlt.models.inkling2.metadata import (
         _share_sconv_sequence_metadata,
-        sconv_sequence_metadata,
+        step_metadata_cache,
     )
 
     calls = []
@@ -510,13 +584,13 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     first_group, next_group = make_batch(offsets, 2), make_batch(offsets, 3)
     other_layout = make_batch(torch.tensor([0, 3, 6]), 4)
 
-    handle = sconv_sequence_metadata.set({})
+    handle = step_metadata_cache.set({})
     try:
         native = first.build(0, first_group)
         shared = second.build(0, next_group)
         separate = second.build(0, other_layout)
     finally:
-        sconv_sequence_metadata.reset(handle)
+        step_metadata_cache.reset(handle)
 
     assert calls == [first_group, other_layout]
     assert shared.seq_idx is native.seq_idx
@@ -525,6 +599,46 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     assert shared.block_table is next_group.block_table_tensor
     assert separate.seq_idx is not shared.seq_idx
     assert second.build(0, next_group).seq_idx is not shared.seq_idx
+
+
+def test_inkling_attn_metadata_shares_geometry_via_update_block_table():
+    pytest.importorskip("vllm")
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
+
+    from vllm_rlt.models.inkling2.metadata import _share_inkling_attn_metadata, step_metadata_cache
+
+    calls, qsl, seqs = [], torch.tensor([0, 1, 2], dtype=torch.int32), torch.tensor([12, 16])
+    builder = _inkling_attn_builder(use_full_cuda_graph=True, max_cudagraph_size=64)
+
+    def native_build(_, c, fast=False):
+        calls.append(c)
+        return Inkling2AttentionMetadata(2, 1, qsl, 16, seqs, c.block_table_tensor, c.slot_mapping)
+
+    def make(rows, slots):
+        return SimpleNamespace(
+            query_start_loc=qsl,
+            num_reqs=2,
+            num_actual_tokens=2,
+            max_query_len=1,
+            max_seq_len=16,
+            causal=True,
+            mm_req_doc_ranges=None,
+            block_table_tensor=rows,
+            slot_mapping=slots,
+        )
+
+    builder.build = native_build
+    _share_inkling_attn_metadata(builder)
+    c1 = make(torch.tensor([[1, 2]]), torch.tensor([10, 11]))
+    c2 = make(torch.tensor([[3, 4]]), torch.tensor([20, 21]))
+    tok = step_metadata_cache.set({})
+    try:
+        m1, m2 = builder.build(0, c1), builder.build(0, c2)
+    finally:
+        step_metadata_cache.reset(tok)
+    assert len(calls) == 1 and m2.block_table is c2.block_table_tensor
+    assert m2.slot_mapping is c2.slot_mapping and m2.query_start_loc is m1.query_start_loc
+    assert m2.seq_lens is m1.seq_lens
 
 
 def test_full_metadata_layout_resolves_live_cuda_fields_and_order(monkeypatch):
@@ -600,3 +714,136 @@ def test_full_metadata_layout_resolves_live_cuda_fields_and_order(monkeypatch):
     ephemeral_tensor = ref(attention.scheduler_metadata)
     del attention, layers
     assert original_attention() is None and ephemeral_tensor() is None
+
+
+@pytest.mark.parametrize(
+    "op,counts,prefill,depths,expected",
+    [
+        (LoopOp.CORE, (1, 1, 1), False, (0, 0, 0), 4),
+        (LoopOp.CORE, (1, 1, 1), False, (1, 1, 1), 4),
+        (LoopOp.CODA, (1, 1, 1), False, (0, 1, 2), 4),
+        (LoopOp.PRELUDE, (1, 1), False, (0, 0), 2),
+        (LoopOp.CORE, (1,) * 5, False, (0,) * 5, None),
+        (LoopOp.PRELUDE, (1,), True, (0,), 8),
+        (LoopOp.CORE, (5, 3), True, (1, 1), 8),
+        (LoopOp.CODA, (8, 1), True, (2, 2), 16),
+        (LoopOp.CORE, (17,), True, (2,), None),
+    ],
+)
+def test_tp_group_dispatch_by_live_tokens(op, counts, prefill, depths, expected):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2, data_parallel_size=1)
+    builder = runner._loop_input_builder
+    builder.tp_graph_padding = True
+    graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.full_decode_sizes = (1, 2, 4)
+    graphs.piecewise_sizes = (8, 16)
+    spans = tuple(
+        LoopSpan(str(i), 128, n, depth, prefill=prefill, last_core=op is LoopOp.CORE)
+        for i, (n, depth) in enumerate(zip(counts, depths, strict=True))
+    )
+    step = LoopExecution(op, spans, {}, {})
+    rows = tuple(
+        (s.request_id, i, s.token_start, s.token_count, prefill) for i, s in enumerate(spans)
+    )
+    state = SimpleNamespace(num_tokens=sum(counts), has_prefill=prefill)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, sum(counts), len(spans))
+    actual = builder._pad_graph_inputs(runner, step, state, desc, rows)
+    assert step.is_uniform_decode is (not prefill)
+    if expected is None:
+        assert actual is desc and graphs.mode_for(step) is CUDAGraphMode.NONE
+    else:
+        mode = CUDAGraphMode.PIECEWISE if prefill else CUDAGraphMode.FULL
+        assert graphs.mode_for(step) is actual.cg_mode is mode
+        assert actual.num_tokens == expected
+        assert actual.num_reqs == (None if prefill else expected)
+        assert step.num_tokens_after_padding == (expected if expected > sum(counts) else None)
+
+
+@pytest.mark.parametrize(
+    "case", ["tp1", "dp", "disabled", "draft", "mixed_core", "packed", "exact", "pad"]
+)
+def test_local_rows_do_not_select_the_tp_bucket(case):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1 if case in ("tp1", "dp") else 2,
+        data_parallel_size=2 if case == "dp" else 1,
+    )
+    runner.vllm_config = SimpleNamespace(parallel_config=runner.parallel_config)
+    builder = runner._loop_input_builder
+    builder.tp_graph_padding = case != "disabled"
+    graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.full_decode_sizes = (1, 2, 4)
+    n = 4 if case == "exact" else 3
+    spans = tuple(
+        LoopSpan(str(i), 32, 1, int(i == 0 and case == "mixed_core"), propose_draft=case == "draft")
+        for i in range(n)
+    )
+    step = LoopExecution(LoopOp.CORE, spans, {}, {})
+    step.packed_core = case == "packed"
+    batch = SimpleNamespace(num_tokens=n, has_prefill=False)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, n, n)
+    if case in ("exact", "pad"):
+        with pytest.raises(SystemExit, match="incompatible local rows"):
+            builder._pad_graph_inputs(runner, step, batch, desc, None)
+    else:
+        rows = (
+            tuple((s.request_id, i, 32, 1, False) for i, s in enumerate(spans))
+            if case == "dp"
+            else None
+        )
+        assert builder._pad_graph_inputs(runner, step, batch, desc, rows) is desc
+        assert step.cudagraph_mode_override is None
+
+
+@pytest.mark.parametrize("case", ["last_token", "mixed", "duplicate", "decode"])
+def test_tp_explicit_prefill_positions_need_one_query_per_request(case):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2, data_parallel_size=1)
+    builder = runner._loop_input_builder
+    builder.tp_graph_padding = True
+    graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.piecewise_sizes = (8, 16)
+    spans = (LoopSpan("a", 512, 1, 0, prefill=case != "decode", explicit_position=True),)
+    if case == "duplicate":
+        spans += (LoopSpan("a", 513, 2, 0, prefill=True, explicit_position=True),)
+    elif case == "mixed":
+        spans += (LoopSpan("b", 16, 1, 0),)
+    step = LoopExecution(LoopOp.PRELUDE, spans, {}, {})
+    step.explicit_positions = True
+    n = sum(s.token_count for s in spans)
+    state = SimpleNamespace(num_tokens=n, has_prefill=case != "decode")
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, n, len(spans))
+    rows = tuple(
+        (s.request_id, i, s.token_start, s.token_count, s.prefill) for i, s in enumerate(spans)
+    )
+    actual = builder._pad_graph_inputs(runner, step, state, desc, rows)
+    if case in ("last_token", "mixed"):
+        assert actual.cg_mode is CUDAGraphMode.PIECEWISE
+        assert actual.num_tokens == 8 and not step.is_uniform_decode
+    else:
+        assert actual is desc and step.cudagraph_mode_override is None

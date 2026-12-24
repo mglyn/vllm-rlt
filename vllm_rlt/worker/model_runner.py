@@ -6,6 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import replace
 from functools import wraps
 from threading import RLock
@@ -13,9 +14,10 @@ from typing import Any, ParamSpec, TypeAlias, cast
 
 import torch
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -29,10 +31,13 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.workspace import lock_workspace
 
 from vllm_rlt.config import (
     LoopRuntimeConfig,
+    supports_block_speculation,
+    supports_packed_cross_depth_decode,
     supports_prefill_pipeline,
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
@@ -40,9 +45,12 @@ from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
+from vllm_rlt.worker.parallel_graph import check_graph_fallback, coordinate_tp_graphs
 from vllm_rlt.worker.speculative import (
     mask_draft_samples,
+    profile_block_verification,
     store_block_drafts,
+    store_mixed_block_drafts,
     verify_speculative_block,
 )
 
@@ -104,39 +112,53 @@ def _loop_uva_defaults(capacity: int) -> Iterator[None]:
         _runner_uva_capacity.reset(token)
 
 
+def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> LoopModelRunner:
+    """Create a loop model runner with native worker-level graphs disabled."""
+    parallel = worker.parallel_config
+    if parallel.data_parallel_size > 1 or parallel.pipeline_parallel_size > 1:
+        raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
+
+    # UniProc shares the engine config with its worker. Keep the selected
+    # loop graph mode available to the scheduler when disabling native graphs.
+    worker_config = copy(worker.vllm_config)
+    graph_config = copy(worker_config.compilation_config)
+    graph_mode = graph_config.cudagraph_mode
+    graph_config.cudagraph_mode = CUDAGraphMode.NONE
+    worker_config.compilation_config = graph_config
+    worker.vllm_config = worker_config
+    worker.compilation_config = graph_config
+    with set_current_vllm_config(worker_config):
+        return runner_cls(worker_config, worker.device, graph_mode)
+
+
 class LoopModelRunner(GPUModelRunner):
     """Coordinate loop operations and submit their physical MRv2 forwards."""
+
+    _piggyback_draft_coda: bool = False
+    _cross_depth_decode: bool = True
+    _packed_cross_depth_decode: bool = True
 
     def __init__(
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
         layout = LoopLayout.from_model_config(vllm_config.model_config)
+        self._first_op = layout.first_op
         stages = int(layout.has_prelude) + layout.num_loops + int(layout.has_coda)
         self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
         with _loop_uva_defaults(self._uva_capacity):
             super().__init__(vllm_config, device)
-        self._loop_cudagraph_manager = (
-            LoopCudaGraphManager(vllm_config, graph_mode)
-            if graph_mode not in (None, CUDAGraphMode.NONE)
-            else None
-        )
-        self._loop_states: LoopStateStore = {}
-        self._draft_states: LoopStateStore = {}
-        self._pending_loop_output: ModelRunnerOutput | AsyncModelRunnerOutput | None = None
-        self._loop_input_builder = LoopInputBuilder()
-        self._uva_pending_events: deque[torch.cuda.Event] = deque()
-        self._uva_current_event: torch.cuda.Event | None = None
-        self._uva_current_event_recorded = False
         options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
-        self._early_uva_release = (
-            self.parallel_config.world_size == 1
-            and vllm_config.kv_transfer_config is None
-            and vllm_config.speculative_config is None
-            and vllm_config.lora_config is None
-            and (not options.self_speculation or options.speculative_tokens > 1)
-        )
+        self._loop_cudagraph_manager = self._make_loop_graph_manager(vllm_config, graph_mode)
+        self._loop_states: LoopStateStore = {}
+        self._draft_states: LoopStateStore = {}
+        self._pending_loop_output: ModelRunnerOutput | AsyncModelRunnerOutput | None = None
+        self._loop_input_builder = LoopInputBuilder(self_speculation=options.self_speculation)
+        self._uva_pending_events: deque[Any] = deque()
+        self._uva_current_event: Any | None = None
+        self._uva_current_event_recorded = False
+        self._early_uva_release = self._use_early_uva_release(vllm_config, options)
         self._coda_tail_moe = (
             envs.VLLM_MOE_SKIP_PADDING
             and self._early_uva_release
@@ -146,28 +168,46 @@ class LoopModelRunner(GPUModelRunner):
         )
         self._trace_steps = options.trace_steps
         self._decode_pipeline = options.decode_pipeline
+        self._piggyback_draft_coda = options.piggyback_draft_coda
         self._prefill_pipeline = supports_prefill_pipeline(vllm_config, options)
-        if options.speculative_tokens > 1:
+        self._block_draft_slots = 0
+        self._block_draft_logits: DraftLogitsCache | None = None
+        if (
+            (layout.has_coda or options.speculative_tokens > 1)
+            and layout.self_speculation
+            and supports_block_speculation(vllm_config, options)
+        ):
+            sched_config = vllm_config.scheduler_config
+            token_limit = min(
+                getattr(sched_config, "max_num_scheduled_tokens", None)
+                or sched_config.max_num_batched_tokens,
+                sched_config.max_num_batched_tokens,
+            )
             draft_slots = min(
                 options.speculative_tokens,
                 self.max_model_len - 1,
-                vllm_config.scheduler_config.max_num_batched_tokens - 1,
+                token_limit - 1,
             )
-            # Slots are overwritten in order on the model stream. Each live
-            # slot belongs to one MRv2 request and one block at a time.
-            self._block_draft_token_ids = torch.empty(
-                (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
-            )
+            if draft_slots > 0:
+                self._block_draft_slots = draft_slots
+                # Slots are overwritten in order on the model stream. Each live
+                # slot belongs to one MRv2 request and one block at a time.
+                self._block_draft_token_ids = torch.empty(
+                    (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
+                )
+        self._async_scheduling = bool(vllm_config.scheduler_config.async_scheduling)
+        self._cross_depth_decode = options.cross_depth_decode
+        self._packed_cross_depth_decode = (
+            self._cross_depth_decode and supports_packed_cross_depth_decode(vllm_config)
+        )
         prefill_lookahead = (
-            layout.has_coda
-            and options.async_prefill_lookahead
-            and bool(vllm_config.scheduler_config.async_scheduling)
+            layout.has_coda and options.async_prefill_lookahead and self._async_scheduling
         )
         if (
             self._prefill_pipeline
             or self._decode_pipeline
             or prefill_lookahead
-            or options.speculative_tokens > 1
+            or self._block_draft_slots > 0
         ):
             # MRv2 already uses its own write pool when admitting requests.
             # These pools rotate at most once per physical forward, matching
@@ -177,13 +217,67 @@ class LoopModelRunner(GPUModelRunner):
             )
             self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
 
+    def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
+        return (
+            self.parallel_config.world_size == 1
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.speculative_config is None
+            and vllm_config.lora_config is None
+            and (not options.self_speculation or options.block_speculation)
+        )
+
+    def _make_device_event(self) -> Any:
+        return torch.cuda.Event(blocking=True)
+
+    def _empty_device_cache(self) -> None:
+        torch.accelerator.empty_cache()
+
+    def _free_device_memory(self) -> int:
+        return int(torch.accelerator.get_memory_info()[0])
+
+    def _make_loop_graph_manager(
+        self, vllm_config: VllmConfig, graph_mode: CUDAGraphMode | None
+    ) -> Any:
+        if graph_mode in (None, CUDAGraphMode.NONE):
+            return None
+        return LoopCudaGraphManager(vllm_config, graph_mode)
+
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
             return super().load_model(*args, **kwargs)
 
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        if (
+            self._block_draft_logits is None
+            and self._block_draft_slots
+            and not self._piggyback_draft_coda
+        ):
+            # Account for the probability cache before vLLM sizes the KV cache.
+            self._block_draft_logits = DraftLogitsCache(
+                self.max_num_reqs,
+                self._block_draft_slots,
+                self.vocab_size,
+                dtype=torch.float32,
+                fill=float("-inf"),
+                device=self.device,
+            )
+        super().profile_run(randomize_inputs=randomize_inputs)
+
+    @torch.inference_mode()
+    def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
+        super()._dummy_sampler_run(hidden_states)
+        if not current_platform.is_cpu():
+            profile_block_verification(self, hidden_states)
+
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
-            return super().initialize_kv_cache(*args, **kwargs)
+            super().initialize_kv_cache(*args, **kwargs)
+        self._packed_cross_depth_decode = (
+            self._cross_depth_decode
+            and supports_packed_cross_depth_decode(
+                self.vllm_config, getattr(self, "kv_cache_config", None)
+            )
+        )
 
     def _needs_loop_graph_capture(self) -> bool:
         graphs = self._loop_cudagraph_manager
@@ -208,17 +302,20 @@ class LoopModelRunner(GPUModelRunner):
         assert self._loop_cudagraph_manager is not None
         layout = LoopLayout.from_model_config(self.model_config)
         with freeze_gc_for_cudagraph_capture():
-            torch.accelerator.empty_cache()
-            free_before = torch.accelerator.get_memory_info()[0]
+            self._empty_device_cache()
+            free_before = self._free_device_memory()
             try:
                 self._loop_cudagraph_manager.warmup(self, layout, profile_only=profile_only)
-                torch.accelerator.empty_cache()
-                memory += max(0, free_before - torch.accelerator.get_memory_info()[0])
+                self._empty_device_cache()
+                memory += max(0, free_before - self._free_device_memory())
             finally:
                 if profile_only:
                     # vLLM releases the temporary KV cache and graph pool next.
                     self._loop_cudagraph_manager.discard_profile_captures()
         if not profile_only:
+            self._loop_input_builder.tp_graph_padding = coordinate_tp_graphs(
+                self, self._loop_cudagraph_manager, layout
+            )
             lock_workspace()
         return memory
 
@@ -245,11 +342,34 @@ class LoopModelRunner(GPUModelRunner):
             )
             slots.append(slot)
             positions.append(start)
-        req_states.num_computed_tokens.gpu.index_copy_(
-            0,
-            self._loop_position_slots.copy_to_uva(slots),
-            self._loop_positions.copy_to_uva(positions),
+        if hasattr(self, "_loop_position_slots"):
+            slot_tensor = self._loop_position_slots.copy_to_uva(slots)
+            pos_tensor = self._loop_positions.copy_to_uva(positions)
+        else:
+            slot_tensor = async_tensor_h2d(slots, device=self.device, dtype=torch.int64)
+            pos_tensor = async_tensor_h2d(positions, device=self.device, dtype=torch.int32)
+        req_states.num_computed_tokens.gpu.index_copy_(0, slot_tensor, pos_tensor)
+
+    def _base_gather_batch_req_state(
+        self, scheduler_output: SchedulerOutput, dummy_run: bool
+    ) -> tuple[BatchReqState | None, int | None]:
+        return super().gather_batch_req_state(scheduler_output, dummy_run)
+
+    def _base_prepare_inputs(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: BatchReqState,
+        batch_desc: BatchExecutionDescriptor,
+        num_active_loras: int,
+    ) -> InputBatch:
+        return super().prepare_inputs(
+            scheduler_output, batch_req_state, batch_desc, num_active_loras
         )
+
+    def _base_prepare_attn(
+        self, input_batch: InputBatch
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        return super().prepare_attn(input_batch)
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -272,8 +392,14 @@ class LoopModelRunner(GPUModelRunner):
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         return self._loop_input_builder.prepare_attn(self, input_batch)
 
-    def _supports_input_layout(self, spans: tuple[LoopSpan, ...]) -> bool:
-        return self._loop_input_builder.supports_layout(self, spans)
+    def _supports_input_layout(
+        self, spans: tuple[LoopSpan, ...], *, allow_drafts: bool = False
+    ) -> bool:
+        return self._loop_input_builder.supports_layout(self, spans, allow_drafts=allow_drafts)
+
+    def _can_pack_core(self) -> bool:
+        can_pack = getattr(getattr(self, "model_state", None), "can_pack_core", None)
+        return can_pack is not None and can_pack()
 
     def _record_uva_completion(self) -> None:
         if not self._uva_current_event_recorded:
@@ -284,7 +410,8 @@ class LoopModelRunner(GPUModelRunner):
     def _submit_forward(
         self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
     ) -> ForwardResult:
-        if not kwargs.get("dummy_run"):
+        is_dummy = bool(kwargs.get("dummy_run") or (len(args) >= 2 and args[1] is True))
+        if not is_dummy:
             # An intermediate RLT receipt can reach EngineCore before device work
             # finishes, and one plan can issue several MRv2 forwards. Count the
             # actual consumers before rotating MRv2's host-visible staging slots.
@@ -295,7 +422,7 @@ class LoopModelRunner(GPUModelRunner):
                 self._uva_current_event = self._uva_pending_events.popleft()
                 self._uva_current_event.synchronize()
             else:
-                self._uva_current_event = torch.cuda.Event(blocking=True)
+                self._uva_current_event = self._make_device_event()
             self._uva_current_event_recorded = False
             step = loop_execution.get()
             if (
@@ -312,7 +439,8 @@ class LoopModelRunner(GPUModelRunner):
     def execute_model(
         self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
     ) -> ForwardResult:
-        if not isinstance(scheduler_output, LoopSchedulerOutput) or kwargs.get("dummy_run"):
+        is_dummy = bool(kwargs.get("dummy_run") or (len(args) >= 2 and args[1] is True))
+        if not isinstance(scheduler_output, LoopSchedulerOutput) or is_dummy:
             self._loop_input_builder.clear_prepared_batch()
             return self._submit_forward(scheduler_output, *args, **kwargs)
 
@@ -334,10 +462,14 @@ class LoopModelRunner(GPUModelRunner):
         )
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         mixed_depth = len({span.depth for span in scheduler_output.spans}) > 1
-        packed_decode = (
+        can_pack = (
             core_samples
-            and mixed_depth
+            and self._packed_cross_depth_decode
             and not contains_prefill
+            and not any(
+                span.block_start is not None or span.propose_draft
+                for span in scheduler_output.spans
+            )
             and (
                 scheduler_output.total_num_scheduled_tokens
                 == len(scheduler_output.spans)
@@ -346,6 +478,13 @@ class LoopModelRunner(GPUModelRunner):
             and (can_pack_decode := getattr(self.model, "can_pack_decode", None)) is not None
             and can_pack_decode(getattr(self, "attn_groups", None))
         )
+        async_adaptive_gate = (
+            can_pack
+            and self._async_scheduling
+            and not self._trace_steps
+            and any(span.check_exit for span in scheduler_output.spans)
+        )
+        packed_decode = async_adaptive_gate or (can_pack and mixed_depth)
         mixed_prefill = (
             op is LoopOp.CORE and contains_prefill and self._prefill_pipeline and mixed_depth
         )
@@ -366,18 +505,47 @@ class LoopModelRunner(GPUModelRunner):
             and self.fast_prefill is None
             and not scheduler_output.scheduled_spec_decode_tokens
             and not any(span.block_start is not None for span in scheduler_output.spans)
-            and self._supports_input_layout(scheduler_output.spans)
+            and (
+                self._supports_input_layout(scheduler_output.spans)
+                or (
+                    self._piggyback_draft_coda
+                    and self._can_pack_core()
+                    and self._supports_input_layout(scheduler_output.spans, allow_drafts=True)
+                )
+            )
         )
-        ordinary_decode = (
+        decode_pipeline_eligible = (
             self._prefill_pipeline
             and partition_core
             and not contains_prefill
             and not scheduler_output.scheduled_spec_decode_tokens
+        )
+        ordinary_decode = (
+            decode_pipeline_eligible
             and all(
                 span.token_count == 1 and not span.check_exit and span.block_start is None
                 for span in scheduler_output.spans
             )
             and self._supports_input_layout(scheduler_output.spans)
+        )
+        first_span = scheduler_output.spans[0]
+        piggyback_merge_core = (
+            self._piggyback_draft_coda
+            and decode_pipeline_eligible
+            and op is LoopOp.CORE
+            and not mixed_depth
+            and all(not span.check_exit for span in scheduler_output.spans)
+            and (
+                (
+                    first_span.depth == 0
+                    and all(span.token_count == 1 for span in scheduler_output.spans)
+                )
+                or all(
+                    span.verifies_block and span.token_count == first_span.token_count
+                    for span in scheduler_output.spans
+                )
+            )
+            and self._supports_input_layout(scheduler_output.spans, allow_drafts=True)
         )
         if op is not LoopOp.CORE:
             merge_core = False
@@ -385,26 +553,43 @@ class LoopModelRunner(GPUModelRunner):
             merge_core = not mixed_depth
         elif contains_prefill:
             merge_core = self._prefill_pipeline and self._supports_input_layout(
-                scheduler_output.spans
+                scheduler_output.spans,
+                allow_drafts=self._piggyback_draft_coda,
             )
         else:
-            merge_core = ordinary_decode and not mixed_depth
+            merge_core = (ordinary_decode and not mixed_depth) or piggyback_merge_core
         if merge_core and mixed_prefill:
             # The same request can appear at several depths with different
             # chunks. Each depth still needs one unique MRv2 row per request.
             requests_by_depth = {(span.depth, span.request_id) for span in scheduler_output.spans}
             merge_core = len(requests_by_depth) == len(scheduler_output.spans)
-        block_l1 = {
-            span
-            for span in scheduler_output.spans
-            if op is LoopOp.CORE
-            and not contains_prefill
-            and span.depth == 0
-            and not span.last_core
-            and span.block_start is not None
-            and span.token_count == 1
-        }
+        block_l1 = (
+            {
+                span
+                for span in scheduler_output.spans
+                if span.depth == 0
+                and not span.last_core
+                and (span.block_start is not None or self._piggyback_draft_coda)
+                and span.token_count == 1
+            }
+            if op is LoopOp.CORE and not contains_prefill and not core_samples
+            else set()
+        )
         merge_block_l1 = len({span.propose_draft for span in block_l1}) == 2
+        mixed_block_coda = (
+            op is LoopOp.CODA
+            and any(
+                span.draft_coda and span.block_start is not None for span in scheduler_output.spans
+            )
+            and any(
+                not span.draft_coda and not span.verifies_block for span in scheduler_output.spans
+            )
+        )
+        merge_core_same_depth = (
+            merge_core
+            and not mixed_depth
+            and any(span.last_core != first_span.last_core for span in scheduler_output.spans[1:])
+        )
         groups = self._build_execution_groups(
             scheduler_output.spans,
             op,
@@ -413,6 +598,8 @@ class LoopModelRunner(GPUModelRunner):
             block_l1=block_l1,
             merge_block_l1=merge_block_l1,
             merge_core=merge_core,
+            merge_core_same_depth=merge_core_same_depth,
+            mixed_block_coda=mixed_block_coda,
         )
         # Worker request/block deltas apply once even when several groups execute.
         exits: dict[str, int] = {}
@@ -441,7 +628,9 @@ class LoopModelRunner(GPUModelRunner):
             step.coda_tail_moe = op is LoopOp.CODA and self._coda_tail_moe
             step.compact_core = compact_core
             step.packed_core = packed_decode
+            step.async_adaptive_gate = async_adaptive_gate
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
+            step.mixed_block_coda = mixed_block_coda
             step.merged_core = (
                 not compact_core
                 and (merge_core or core_samples)
@@ -452,17 +641,18 @@ class LoopModelRunner(GPUModelRunner):
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result
-            if (
-                op is LoopOp.CODA
-                and step.ordered_spans[0].draft_coda
-                and (step.ordered_spans[0].block_start is not None)
-            ):
+            if key == "block_draft":
                 store_block_drafts(self, step.ordered_spans)
                 continue
             if manual_coda or (
-                core_samples and (step.exit_depths or any(span.last_core for span in spans))
+                core_samples
+                and (
+                    step.terminal_mask_gpu is not None
+                    or step.exit_depths
+                    or any(span.last_core for span in spans)
+                )
             ):
-                if packed_decode:
+                if packed_decode and step.terminal_mask_gpu is None:
                     state = self.execute_model_state
                     assert state is not None
                     sample_rows = [
@@ -480,27 +670,25 @@ class LoopModelRunner(GPUModelRunner):
                         self.execute_model_state = state._replace(input_batch=batch)
                 context = loop_execution.set(step)
                 try:
-                    if op is LoopOp.CODA and step.ordered_spans[0].verifies_block:
-                        sample_result = verify_speculative_block(self)
-                        if len(groups) == 1:
-                            self._pending_loop_output = sample_result
-                            return None
-                    else:
-                        sample_result = super().sample_tokens(None)
+                    sample_result = (
+                        verify_speculative_block(self)
+                        if key == "block_verify"
+                        else super().sample_tokens(None)
+                    )
                 finally:
                     loop_execution.reset(context)
                 if (
-                    core_samples
-                    and len(groups) == 1
+                    len(groups) == 1
+                    and (core_samples or key == "block_verify" or mixed_block_coda)
                     and (
-                        not step.exit_depths
+                        step.terminal_mask_gpu is not None
+                        or not step.exit_depths
                         or all(
                             span.last_core for span in spans if span.request_id in step.exit_depths
                         )
                     )
                 ):
-                    # The scheduler already knows planned depths (including final-loop
-                    # adaptive spans) and can read the native receipt without host merge.
+                    # Forward the async receipt when no group or early-exit rows need merging.
                     self._pending_loop_output = sample_result
                     return None
                 self._collect_group_outputs(
@@ -557,6 +745,8 @@ class LoopModelRunner(GPUModelRunner):
         block_l1: set[LoopSpan],
         merge_block_l1: bool,
         merge_core: bool,
+        merge_core_same_depth: bool = False,
+        mixed_block_coda: bool = False,
     ) -> Mapping[ExecutionGroupKey, Sequence[LoopSpan]]:
         if single_group:
             return {0: spans}
@@ -568,13 +758,24 @@ class LoopModelRunner(GPUModelRunner):
         for span in spans:
             if op is LoopOp.PRELUDE:
                 key = 0
+            elif core_samples and span.propose_draft:
+                key = "block_draft"
+            elif core_samples and span.last_core and span.verifies_block:
+                key = "block_verify"
             elif core_samples:
                 key = span.depth, separate_prefill and span.prefill, False
+            elif merge_core_same_depth:
+                key = span.depth, False, False
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:
                 key = span.depth, span.last_core and not merge_core, span.propose_draft
-            elif op is LoopOp.CODA and span.draft_coda and span.block_start is not None:
+            elif (
+                op is LoopOp.CODA
+                and span.draft_coda
+                and span.block_start is not None
+                and not mixed_block_coda
+            ):
                 key = "block_draft"
             elif op is LoopOp.CODA and span.verifies_block:
                 key = "block_verify"
@@ -617,6 +818,10 @@ class LoopModelRunner(GPUModelRunner):
         context = loop_execution.set(step)
         try:
             return self._submit_forward(output, *args, **kwargs)
+        except Exception as error:
+            # Covers exceptions while staging local inputs or launching the graph.
+            check_graph_fallback(self.vllm_config, step, str(error))
+            raise
         finally:
             loop_execution.reset(context)
 
@@ -679,7 +884,9 @@ class LoopModelRunner(GPUModelRunner):
             hidden_states, input_batch, grammar_output
         )
         step = loop_execution.get()
-        if (
+        if step is not None and step.terminal_mask_gpu is not None:
+            num_sampled = torch.where(step.terminal_mask_gpu, num_sampled, 0)
+        elif (
             step is not None
             and step.op is LoopOp.CORE
             and not step.packed_core
@@ -698,6 +905,7 @@ class LoopModelRunner(GPUModelRunner):
                 step.uncommitted_row_ids = rows
                 num_sampled = num_sampled.clone()
                 num_sampled.index_fill_(0, rows, 0)
+        store_mixed_block_drafts(self, step, input_batch, output.sampled_token_ids)
         return output, mask_draft_samples(step, num_sampled), num_rejected
 
     def postprocess_sampled(
@@ -711,7 +919,9 @@ class LoopModelRunner(GPUModelRunner):
     ) -> None:
         self._loop_input_builder.clear_prepared_batch()
         step = loop_execution.get()
-        if step is not None and step.uncommitted_row_ids is not None:
+        if step is not None and step.terminal_mask_gpu is not None:
+            idx_mapping = torch.where(step.terminal_mask_gpu, idx_mapping, -1)
+        elif step is not None and step.uncommitted_row_ids is not None:
             idx_mapping = idx_mapping.clone()
             idx_mapping.index_fill_(0, step.uncommitted_row_ids, -1)
         return super().postprocess_sampled(

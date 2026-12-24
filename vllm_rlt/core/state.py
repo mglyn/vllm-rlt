@@ -23,6 +23,7 @@ class _SpanProgress:
     next_op: LoopOp | None
     next_depth: int = 0
     completed_depth: int = -1
+    draft_eligible: bool = False
     draft_coda: bool = False
     draft_token: int | None = None
     input_token: int | None = None
@@ -51,6 +52,7 @@ class _Submission:
     work: _SpanProgress
     span: LoopSpan
     advanced_after_schedule: bool
+    superseded: bool = False
 
 
 ScheduledSpans = list[tuple[_RequestState, LoopSpan]]

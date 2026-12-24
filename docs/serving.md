@@ -19,12 +19,14 @@ explicitly when invoking upstream `vllm serve` directly.
 | RLT flag | Default | Effect |
 | --- | --- | --- |
 | `--rlt-trace-steps` | False | Log loop spans, stages, and applicable exits or verification results. |
-| `--rlt-self-speculation` | False | Enable greedy self-speculation for Inkling. |
+| `--rlt-self-speculation` | False | Enable self-speculation (Ouro requires Block mode). |
 | `--rlt-speculative-tokens` | 1 | Maximum candidates per block. Values above one require self-speculation. |
+| `--rlt-piggyback-draft-coda` | False | Piggyback greedy Inkling draft Coda onto ready target Coda batches. Requires `--rlt-self-speculation` and `--rlt-speculative-tokens 1`. |
 
-The two boolean flags also accept their `--no-rlt-...` forms. With
+The three boolean flags also accept their `--no-rlt-...` forms. With
 upstream `vllm serve`, pass the corresponding keys `rlt_trace_steps`,
-`rlt_self_speculation`, and `rlt_speculative_tokens` via
+`rlt_self_speculation`, `rlt_speculative_tokens`, and
+`rlt_piggyback_draft_coda` via
 `--additional-config`. RLT's CLI flags override those values if supplied.
 Unrecognized keys with the `rlt_` prefix are rejected. The ordinary
 vLLM flags for serving, capacity, and request ordering still apply.
@@ -92,5 +94,6 @@ vllm-rlt serve ./inkling-varloop --served-model-name inkling --language-model-on
 ```
 
 These bucket sizes are an example, with prefill measured in tokens and
-decode measured in requests. The runtime can use eager execution for
-incompatible shapes. [Graph modes and fallback](cuda-graphs.md)
+decode measured in requests. With `--tensor-parallel-size 2`, eligible
+Inkling execution groups automatically reuse compatible buckets across
+both ranks. Shapes outside the captured range can run eagerly. [Graph modes and fallback](cuda-graphs.md)

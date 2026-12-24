@@ -37,6 +37,14 @@ class LoopLayout:
             num_passes = resolve_looped_qwen_num_passes(model_config)
             return cls(num_passes, True, True, num_passes > 1)
         text = model_config.hf_text_config
+        if text.model_type == "arloop":
+            return cls(
+                text.loop_count,
+                False,
+                False,
+                False,
+                async_core_lookahead=text.loop_count > 1,
+            )
         if text.model_type == "ouro":
             return cls(
                 text.total_ut_steps,
@@ -47,6 +55,7 @@ class LoopLayout:
                 prefer_running_core=True,
                 full_input_admission=True,
                 async_core_lookahead=True,
+                self_speculation=True,
             )
         if text.model_type == "dory":
             return cls(

@@ -11,6 +11,10 @@ from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 
 class LoopAsyncScheduler(LoopScheduler):
+    @property
+    def _optimistic_adaptive_enabled(self) -> bool:
+        return self._packed_cross_depth_decode and not self.trace_steps
+
     def _get_pending_span_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         request = state.request
         layout = self.layout
@@ -19,33 +23,35 @@ class LoopAsyncScheduler(LoopScheduler):
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
             return None
-        can_lookahead_prefill = (
-            work.prefill
-            and self.async_prefill_lookahead
-            and not work.produces_token
-            and not request.num_output_tokens
-            and work.token_start + work.token_count < request.num_prompt_tokens
-        )
-        if layout.async_core_lookahead:
-            # The compute stream writes this chunk's Core KV before the next reads it.
-            if can_lookahead_prefill:
+        if work.prefill:
+            if (
+                self.async_prefill_lookahead
+                and not self.decode_pipeline
+                and not work.produces_token
+                and not request.num_output_tokens
+                and work.token_start + work.token_count < request.num_prompt_tokens
+            ):
                 return work
-            _, adaptive = self._decode_limits(request)
-            if not adaptive and self._can_lookahead_decode(request, work):
+            if not layout.async_core_lookahead:
+                return None
+        if not self._can_lookahead_decode(request, work):
+            return None
+        depth_limit, adaptive = self._decode_limits(request)
+        if adaptive:
+            if (
+                layout.async_core_lookahead
+                and self._optimistic_adaptive_enabled
+                and state.num_in_flight_spans == 1
+                and work.completed_depth == work.depth_limit - 2
+            ):
                 return work
             return None
-        if (
-            self.self_speculation
-            and not work.prefill
-            and (self.speculative_tokens == 1 or work.depth_limit > 1)
+        if self.self_speculation and (
+            work.speculative_block is not None
+            or (not self.piggyback_draft_coda and (self.speculative_tokens == 1 or depth_limit > 1))
         ):
             return None
-        if work.prefill:
-            if can_lookahead_prefill and not self.decode_pipeline:
-                return work
-        elif self._can_lookahead_decode(request, work):
-            return work
-        return None
+        return work
 
     def _can_lookahead_decode(self, request: LoopRequest, work: _SpanProgress) -> bool:
         return (
@@ -56,22 +62,29 @@ class LoopAsyncScheduler(LoopScheduler):
         )
 
     def _update_span_after_schedule(
-        self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
+        self,
+        state: _RequestState,
+        work: _SpanProgress,
+        op: LoopOp,
+        span: LoopSpan,
+        *,
+        allow_optimistic_adaptive: bool = False,
     ) -> bool:
+        work.draft_eligible = False
         if span.sample:
             state.request.num_output_placeholders += 1
         if self.decode_pipeline:
             return super()._update_span_after_schedule(state, work, op, span)
         if span.block_start is not None:
-            if op is LoopOp.CODA and not span.draft_coda:
+            if span.sample:
                 return super()._update_span_after_schedule(state, work, op, span)
             self._advance_span_progress(state, work, op, span, exited=False)
             return True
         if op is LoopOp.PRELUDE or (
             op is LoopOp.CORE
-            and not span.check_exit
+            and (not span.check_exit or allow_optimistic_adaptive)
             and not span.last_core
-            and not span.propose_draft
+            and (not span.propose_draft or self.piggyback_draft_coda)
         ):
             self._advance_span_progress(state, work, op, span, exited=False)
             return True
@@ -90,7 +103,9 @@ class LoopAsyncScheduler(LoopScheduler):
         min_prio: int | None = None
         for subs in self._submissions_by_output_id.values():
             for sub in subs:
-                if not sub.span.check_exit:
+                if sub.superseded:
+                    continue
+                if not sub.span.check_exit or sub.span.last_core or sub.advanced_after_schedule:
                     continue
                 if not self._priority_policy:
                     return True, None

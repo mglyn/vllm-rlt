@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -19,7 +20,10 @@ def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "Stream", object)
     config = SimpleNamespace(
-        additional_config={"rlt_self_speculation": True, "rlt_speculative_tokens": 8},
+        additional_config={
+            "rlt_self_speculation": True,
+            "rlt_speculative_tokens": 8,
+        },
         compilation_config=SimpleNamespace(
             decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
             prefill_cudagraph_capture_token_sizes=[8, 16, 32, 64],
@@ -30,13 +34,16 @@ def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):
         model_config=SimpleNamespace(max_model_len=200),
     )
     graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
-    assert graphs.verify_sizes == (1, 2, 4)
-    assert {9, 18, 36} <= graphs.sizes
-    assert 72 not in graphs.sizes
-    assert graphs.get_padded_verify_num_reqs(2) is None
-    graphs.full_verify_sizes = (1, 4)
-    assert graphs.get_padded_verify_num_reqs(2) == 4
-    assert graphs.get_padded_verify_num_reqs(5) is None
+    assert graphs.verify_sizes[9] == (1, 2, 4) and graphs.verify_sizes[5] == (1, 2, 4, 8)
+    assert {9, 18, 36, 40} <= graphs.sizes and 72 not in graphs.sizes
+    assert graphs._max_full_tokens == 40  # PIECEWISE prefill 64 is excluded.
+    assert LoopCudaGraphManager(config, CUDAGraphMode.PIECEWISE)._max_full_tokens == 0
+    assert graphs.get_padded_num_reqs(2, 9) is None
+    graphs.full_verify_sizes = {9: (1, 4), 5: (1, 2, 8)}
+    assert graphs.get_padded_num_reqs(2, 9) == 4
+    assert graphs.get_padded_num_reqs(2, 5) == 2
+    assert graphs.get_padded_num_reqs(5, 9) is None
+    assert graphs.get_padded_num_reqs(2, 6) is None
 
 
 def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypatch):
@@ -44,12 +51,17 @@ def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypa
     from vllm_rlt.worker import speculative
 
     runner = _make_runner()
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=np.array([0, 0.7, 0]))),
+        compute_nans=False,
+    )
     batch = SimpleNamespace(
         req_ids=["short", "long"],
         num_reqs=2,
         num_tokens=6,
         num_scheduled_tokens=torch.tensor([2, 4]),
         idx_mapping=torch.tensor([2, 0], dtype=torch.int32),
+        idx_mapping_np=np.array([2, 0], dtype=np.int32),
         query_start_loc=torch.tensor([0, 2, 6], dtype=torch.int32),
     )
     runner.execute_model_state = SimpleNamespace(
@@ -58,7 +70,11 @@ def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypa
         cudagraph_stats=None,
     )
     runner._block_draft_token_ids = torch.tensor([[11, 99, 42], [0, 0, 0], [7, 8, 11]])
-    monkeypatch.setattr(speculative, "_greedy_block_tokens", lambda runner, hidden: hidden)
+    monkeypatch.setattr(
+        speculative,
+        "_block_logits",
+        lambda runner, hidden: torch.nn.functional.one_hot(hidden, 16).float(),
+    )
     runner.main_stream = runner.output_copy_stream = None
     runner.check_ep_fault = False
     updates = []
@@ -111,17 +127,76 @@ def test_block_prepared_state_uses_the_corresponding_coda_route(monkeypatch):
         finally:
             loop_execution.reset(token)
 
+    prepare(LoopOp.PRELUDE, span)
+    assert not runner._loop_input_builder.prepared_batch.keep_model_state
+    runner._loop_input_builder.self_speculation = True
+    runner._loop_input_builder.clear_prepared_batch()
+
     entry = prepare(LoopOp.PRELUDE, span)
-    assert runner._loop_input_builder.prepared_batch.keep_model_state
+    prepared = runner._loop_input_builder.prepared_batch
+    assert prepared.keep_model_state
     assert prepare(LoopOp.CORE, replace(span, propose_draft=True)) is entry
-    assert prepare(LoopOp.CODA, replace(span, draft_coda=True)) is not entry
-    assert runner._loop_input_builder.prepared_batch is None
+    continuation = Mock()
+    prepared.packed_state = continuation
+    assert prepare(LoopOp.CODA, replace(span, draft_coda=True)) is entry
+    continuation.unpack.assert_called_once()
+    assert prepared.packed_state is None
 
     verify = replace(span, token_count=3, depth=1)
     deep = prepare(LoopOp.CORE, verify)
     assert runner._loop_input_builder.prepared_batch.keep_model_state
     assert prepare(LoopOp.CODA, replace(verify, depth=2)) is deep
     assert prepare(LoopOp.PRELUDE, span) is not deep
+
+
+def test_full_graph_replay_distinguishes_equal_token_widths_and_padded_verify(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor as Desc
+
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    graphs, _, _, _, _ = _ordinary_tau_fixture(monkeypatch)
+    graphs.sizes, runner = {10}, _make_runner()
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1, data_parallel_size=1)
+    runner._loop_cudagraph_manager = graphs
+    hidden, positions = torch.zeros((10, 4)), torch.arange(10)
+    pad = runner._loop_input_builder._pad_graph_inputs
+    kw = dict(stack_input_blocks=1, stack_output_blocks=0, positions_index=1)
+
+    def run(reqs, width):
+        spans = tuple(
+            LoopSpan(str(i), 8, width, 1, block_start=8 if width > 1 else None) for i in range(reqs)
+        )
+        step = LoopExecution(LoopOp.CORE, spans, {}, {}, graphs)
+        step.ordered_spans = spans
+        if graphs.warming_up:
+            step.is_uniform_decode = True
+        else:
+            live = reqs * width
+            state = SimpleNamespace(num_tokens=live, has_prefill=False)
+            in_desc = Desc(
+                CUDAGraphMode.FULL if live == 10 and width == 1 else CUDAGraphMode.NONE, live, reqs
+            )
+            desc = pad(runner, step, state, in_desc, spans)
+            if live == 10 and width == 1 and graphs.full_decode_sizes:
+                assert desc is in_desc and step.cudagraph_mode_override is CUDAGraphMode.FULL
+            if live < 10:
+                assert (step.num_tokens_after_padding, desc.num_reqs, desc.max_query_len) == (
+                    10,
+                    5,
+                    2,
+                )
+        args = (("core", 1), step, lambda *_: width, hidden, positions)
+        return graphs.run(*args, mode=graphs.mode_for(step), **kw)
+
+    assert [run(10 // w, w) for w in (1, 2, 5)] == [(1, True), (2, True), (5, True)]
+    assert len(graphs.entries) == 3
+    graphs.warming_up, graphs.warmed_up = False, True
+    graphs.full_decode_sizes, graphs.full_verify_sizes = (10,), {2: (5,), 5: (2,)}
+    assert [run(10, 1), run(4, 2), run(2, 5)] == [(1, True), (2, True), (5, True)]
+    graphs.full_decode_sizes = ()
+    assert run(10, 1) == (1, False)
 
 
 def test_piecewise_graph_keeps_fixed_conv_addresses_and_live_attention():
@@ -185,7 +260,7 @@ def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
     from vllm.config import get_current_vllm_config
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_rlt.worker import model_runner as loop_model_runner
+    from vllm_rlt.worker import gpu_worker
     from vllm_rlt.worker.gpu_worker import LoopWorker
 
     selected_mode = CUDAGraphMode.FULL_AND_PIECEWISE
@@ -202,7 +277,7 @@ def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
         assert mode is selected_mode
         return worker_config
 
-    monkeypatch.setattr(loop_model_runner, "LoopModelRunner", runner)
+    monkeypatch.setattr(gpu_worker, "LoopModelRunner", runner)
     worker = object.__new__(LoopWorker)
     worker.vllm_config = config
     worker.compilation_config = config.compilation_config
@@ -233,15 +308,19 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
         model_config=SimpleNamespace(max_model_len=100),
     )
     graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
-    graphs.verify_sizes = (1, 2)
-    graphs.verify_query_len = 9
+    graphs.verify_sizes = {9: (1, 2), 5: (1, 2)}
     shapes = []
 
     def warm_shape(runner, model_capture, layout, requests, tokens, prefill, loop_targets):
         assert model_capture is capture
         assert layout.has_prelude and layout.has_coda
         shapes.append((requests, tokens, prefill, loop_targets))
-        entries = max(loop_targets) + 1 + len(loop_targets)
+        is_verify = not prefill and tokens > requests
+        entries = (
+            max(loop_targets) - 1 + len(loop_targets)
+            if is_verify
+            else max(loop_targets) + 1 + len(loop_targets)
+        )
         if not prefill and tokens in (4, 18):
             entries -= 1  # An incomplete bucket must not be used for FULL padding.
         mode = CUDAGraphMode.PIECEWISE if prefill else CUDAGraphMode.FULL
@@ -270,14 +349,86 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
         (2, 128, True, (3,)),
         (1, 64, True, (3,)),
         (1, 1, True, (3,)),
-    ] + [(n, n * 9, False, verify_targets) for n in (1, 2)]
-    assert graphs.full_verify_sizes == (1,)
+    ] + [(n, n * width, False, verify_targets) for width in (9, 5) for n in (1, 2)]
+    assert graphs.full_verify_sizes == {9: (1,), 5: (1, 2)}
     assert graphs.full_decode_sizes == (1, 2, 6)
-    assert graphs.padded_decode_size(3) == 6
+    assert graphs.get_padded_num_reqs(3) == 6
     assert graphs.piecewise_sizes == (1, 64, 128)
     assert graphs.padded_piecewise_size(63) == 64
     assert graphs.padded_piecewise_size(65) == 128
     assert graphs.padded_piecewise_size(129) is None
+
+
+def test_warm_shape_runs_verify_prelude_and_core0_eagerly(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker import cuda_graph
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, LoopGraphCapture
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=[2],
+            prefill_cudagraph_capture_token_sizes=[],
+            max_cudagraph_capture_size=16,
+            max_decode_cudagraph_capture_tokens=16,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        model_config=SimpleNamespace(max_model_len=64),
+    )
+    graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_DECODE_ONLY)
+    monkeypatch.setattr(
+        cuda_graph,
+        "prepare_inputs_to_capture",
+        lambda *a, **k: SimpleNamespace(attn_metadata={}, slot_mappings={}),
+    )
+    monkeypatch.setattr(cuda_graph, "set_forward_context", lambda *a, **k: nullcontext())
+    seen: list[tuple[LoopOp, int, CUDAGraphMode]] = []
+
+    def fake_model(input_ids, positions):
+        step = loop_execution.get()
+        assert step is not None
+        seen.append((step.op, step.spans[0].depth, graphs.mode_for(step)))
+
+    t = torch.zeros(1)
+    buf = SimpleNamespace(
+        input_ids=torch.zeros(16, dtype=torch.long),
+        positions=torch.zeros(16, dtype=torch.long),
+        is_padding=torch.zeros(16, dtype=torch.bool),
+        query_start_loc=t,
+        seq_lens=t,
+    )
+    runner = SimpleNamespace(
+        vllm_config=config,
+        model_state=None,
+        input_buffers=buf,
+        block_tables=SimpleNamespace(slot_mappings=t, input_block_tables=()),
+        attn_groups=None,
+        kv_cache_config=None,
+        pcp_manager=None,
+        dcp_size=1,
+        ubatch_runner=None,
+        get_model=lambda: fake_model,
+    )
+    layout = LoopLayout(3, True, True, True)
+    none, full = CUDAGraphMode.NONE, CUDAGraphMode.FULL
+    graphs._warm_shape(runner, LoopGraphCapture(), layout, 2, 10, False, (3, 2))
+    assert seen == [
+        (LoopOp.PRELUDE, 0, none),
+        (LoopOp.CORE, 0, none),
+        (LoopOp.CORE, 1, full),
+        (LoopOp.CORE, 2, full),
+        (LoopOp.CODA, 0, full),
+        (LoopOp.PRELUDE, 0, none),
+        (LoopOp.CORE, 0, none),
+        (LoopOp.CORE, 1, full),
+        (LoopOp.CODA, 0, full),
+    ]
+    seen.clear()
+    graphs._warm_shape(runner, LoopGraphCapture(), layout, 2, 2, False, (3,))
+    assert [mode for _, _, mode in seen] == [full] * 5
 
 
 def test_packed_graph_capture_leaves_the_serving_kv_view_unbound(monkeypatch):
@@ -590,6 +741,7 @@ def _ordinary_tau_fixture(monkeypatch):
     graphs.entries = {}
     graphs._full_layout_ids = {}
     graphs.warming_up = True
+    graphs.warmed_up = False
     graphs.capture_stream = stream
     graphs._capture_stacks = {}
     metadata = SimpleNamespace(reject=False)
@@ -767,6 +919,9 @@ def test_prepared_graph_hit_uses_live_views_and_only_stages_input_data(monkeypat
     assert torch.equal(case.entry.inputs[0][0], stack[0])
     assert (case.entry.inputs[0][1:] == -1).all()
     assert torch.equal(case.entry.inputs[1], values)
+    (variant_key,) = case.step.prepared_batch.graph_cache.hits
+    (entry_key,) = case.graphs.entries
+    assert variant_key == entry_key[:4] and variant_key[3] == (2 if mode == "FULL" else None)
 
 
 @pytest.mark.parametrize(
@@ -1041,3 +1196,166 @@ def test_run_defers_graph_replay_until_after_warmup(monkeypatch, mode_name):
     case.graphs.warming_up = False
     assert case.run() == "replayed"
     assert calls == {"eager": 2, "capture": 1, "replay": 1}
+
+
+def _tp_runner(tp=2):
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(
+        tensor_parallel_size=tp,
+        world_size=tp,
+        data_parallel_size=1,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=False,
+    )
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=runner.parallel_config,
+        speculative_config=None,
+        kv_transfer_config=None,
+        lora_config=None,
+        additional_config={},
+    )
+    runner.fast_prefill = None
+    runner._supports_input_layout = lambda _: True
+    runner.model_state = SimpleNamespace(supports_tp_graph_padding=lambda _: True)
+    return runner
+
+
+@pytest.mark.parametrize("case", ["subset", "layout", "variant", "mode", "local_veto", "peer_veto"])
+def test_tp_uses_only_complete_compatible_captures(monkeypatch, case):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker import parallel_graph
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+
+    runner = _tp_runner(tp=8)
+    layout = LoopLayout(2, True, True, False)
+    graphs = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.warmed_up = False
+    graphs.full_decode_sizes = (2, 4)
+    graphs.piecewise_sizes = (4, 8)
+    graphs.entries = {}
+    full, piece = CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE
+    ops = [(LoopOp.PRELUDE, 0), (LoopOp.CORE, 0), (LoopOp.CORE, 1), (LoopOp.CODA, 0)]
+    for mode, n in [(full, 2), (full, 4), (piece, 4), (piece, 8)]:
+        for op in ops:
+            # Missing the second CORE capture is not a usable bucket.
+            if mode == piece and n == 8 and op == (LoopOp.CORE, 1):
+                continue
+            key = mode, op, n, 1 if mode is full else None, ("buf", n), 7, None
+            graphs.entries[key] = SimpleNamespace(operation=op, metadata_layout=("conv", n))
+    assert not graphs.capture_inventory(layout)  # profile only
+    graphs.warmed_up = True
+    peer = graphs.capture_inventory(layout)
+    assert set(peer) == {(full, 2), (full, 4), (piece, 4)}
+    if case == "local_veto":
+        runner.model_state.supports_tp_graph_padding = lambda _: False
+    elif case == "subset":
+        del peer[full, 4]
+    elif case in ("layout", "variant"):
+        changed = list(peer[full, 4].pop())
+        changed[-1 if case == "layout" else 1] = ("different",)
+        peer[full, 4].add(tuple(changed))
+
+    group = object()
+    monkeypatch.setattr(parallel_graph, "get_tp_group", lambda: SimpleNamespace(cpu_group=group))
+
+    def gather(inventories, local, **kwargs):
+        assert (local is None) == (case == "local_veto")
+        assert len(inventories) == 8 and kwargs["group"] is group
+        mode = piece if case == "mode" else graphs.mode
+        inventories[:] = [local] * 7 + [None if case == "peer_veto" else (mode, peer)]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    assert parallel_graph.coordinate_tp_graphs(runner, graphs, layout)
+    veto = case in ("local_veto", "peer_veto", "mode")
+    assert graphs.full_decode_sizes == (() if veto else (2,))
+    assert graphs.piecewise_sizes == (() if veto else (4,))
+
+
+@pytest.mark.parametrize("case", ["mp", "speculation", "external", "transfer", "dp", "layout"])
+def test_tp_graph_execution_requirements(case):
+    pytest.importorskip("vllm")
+    from vllm_rlt.worker.parallel_graph import _supports_tp_graphs
+
+    runner = _tp_runner()
+    if case == "speculation":
+        runner.vllm_config.additional_config = {"rlt_self_speculation": True}
+    elif case == "external":
+        runner.parallel_config.distributed_executor_backend = "external_launcher"
+    elif case == "transfer":
+        runner.vllm_config.kv_transfer_config = object()
+    elif case == "dp":
+        runner.parallel_config.data_parallel_size = 2
+    elif case == "layout":
+        runner._supports_input_layout = lambda _: False
+    assert _supports_tp_graphs(runner) is (case == "mp")
+
+
+@pytest.mark.parametrize("mode", ["FULL", "PIECEWISE"])
+@pytest.mark.parametrize("exact", [True, False])
+@pytest.mark.parametrize("miss", ["dispatch", "entry", "metadata", "borrowed"])
+def test_tp_replay_never_launches_local_eager_work(monkeypatch, mode, exact, miss):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    case = _prepared_replay(monkeypatch, mode)
+    case.graphs.config = _tp_runner().vllm_config
+    case.step.cudagraph_mode_override = getattr(CUDAGraphMode, mode)
+    if not exact:
+        case.step.num_tokens_after_padding = 2
+        case.step.prepared_batch.input_batch.num_tokens = 1
+    case.step.prepared_batch.graph_cache = None
+    if miss == "dispatch":
+        case.graphs.sizes = frozenset()
+    elif miss == "entry":
+        case.graphs.entries.clear()
+    elif miss == "metadata":
+        monkeypatch.setattr(case.entry.metadata, "stage", lambda *_: None)
+    else:
+        monkeypatch.setattr(case.entry, "matches_borrowed_inputs", lambda *_: False)
+    with pytest.raises(SystemExit, match="TP graph replay failed"):
+        case.run(body=lambda *_: pytest.fail("rank launched eager collectives"))
+
+
+@pytest.mark.parametrize("case", ["varloop", "fixed", "backend", "shared_kv"])
+def test_inkling_tp_padding_qualifies_model_and_cache_owners(case):
+    pytest.importorskip("vllm")
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
+
+    from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
+    from vllm_rlt.worker.parallel_graph import _supports_tp_graphs
+
+    runner = _tp_runner()
+    text = SimpleNamespace(
+        model_type="inkling2_loop_text",
+        loop_config={"is_varloop": case != "fixed"},
+        num_loop_passes=4,
+        loop_share_cache=case == "shared_kv",
+    )
+    runner.model_state = object.__new__(LoopInklingModelState)
+    runner.model_state.vllm_config = runner.vllm_config
+    runner.vllm_config.model_config = SimpleNamespace(hf_text_config=text)
+    backends = [Inkling2AttentionBackend, object if case == "backend" else InklingSconvBackend]
+    runner.attn_groups = [[SimpleNamespace(backend=b)] for b in backends]
+    assert LoopLayout.from_model_config(runner.vllm_config.model_config).self_speculation
+    assert _supports_tp_graphs(runner) is (case in ("fixed", "varloop"))
+
+
+def test_non_output_rank_propagates_replay_failure_through_mp_rpc(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    case = _prepared_replay(monkeypatch)
+    case.graphs.config = _tp_runner().vllm_config
+    case.step.cudagraph_mode_override = CUDAGraphMode.FULL
+    case.graphs.sizes = frozenset()
+    worker = SimpleNamespace(
+        execute_model=lambda: case.run(body=lambda *_: pytest.fail("unexpected eager launch"))
+    )
+    process = SimpleNamespace(rank=1, worker=worker, handle_output=lambda *_: pytest.fail("reply"))
+    with pytest.raises(SystemExit, match="TP graph replay failed"):
+        WorkerProc._execute_worker_rpc(process, ("execute_model", (), {}, 0))

@@ -10,8 +10,13 @@ chosen loop depth.
 | --- | --- | --- | --- |
 | Inkling-2 Mini Fixed Loop | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVIDIA CUDA, smoke-tested on B300 | Three passes |
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
-| Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
+| Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA H20e, BF16 | Four by default, request budget or learned exit |
+| Ouro-1.4B-Thinking | [ByteDance/Ouro-1.4B-Thinking](https://huggingface.co/ByteDance/Ouro-1.4B-Thinking) | NVIDIA H20e, BF16 | Four by default, request budget or learned exit |
+| Ouro-2.6B | [ByteDance/Ouro-2.6B](https://huggingface.co/ByteDance/Ouro-2.6B) | NVIDIA H20e, BF16 | Four by default, request budget or learned exit |
+| Ouro-2.6B-Thinking | [ByteDance/Ouro-2.6B-Thinking](https://huggingface.co/ByteDance/Ouro-2.6B-Thinking) | NVIDIA H20e, BF16 | Four by default, request budget or learned exit |
+| Ouro (Ascend NPU) | ByteDance/Ouro-{1.4B,2.6B}{,-Thinking} | Ascend 910B3 (A2), FULL ACLGraph + async scheduling | Four by default, fixed budget or learned exit on decode ([Ascend recipe](recipes/ouro-ascend.md)) |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
+| ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
 
 ## Adaptive Computation
@@ -101,14 +106,15 @@ parallelism gates. [Compatibility](compatibility.md#feature-gates) ·
 ## Ouro-1.4B
 
 Ouro runs recurrent Core passes and exposes the final or exited state
-directly for sampling. On decode, its gate can choose an earlier exit.
-The adapter backfills skipped cache depths for future tokens. For a first
-run, use synchronous eager serving and the checkpoint's full depth.
+directly for sampling. On decode, its learned gate can choose an earlier
+exit and backfill skipped cache depths for future tokens. For a first run,
+start with eager serving at the checkpoint's full depth; default per-pass
+async scheduling is enabled automatically.
 
 ```bash
 hf download ByteDance/Ouro-1.4B --revision 574fa66cb8bf5abdc979642d01cf2b79b16bfab1 --local-dir ./ouro
-vllm-rlt serve ./ouro --served-model-name ouro --trust-remote-code \
-  --dtype bfloat16 --attention-backend TRITON_ATTN --no-async-scheduling --enforce-eager
+vllm-rlt serve ./ouro --served-model-name ouro \
+  --dtype bfloat16 --attention-backend TRITON_ATTN --enforce-eager
 ```
 
 Ouro can accept a fixed `rlt_target_loops` or the learned-exit options
@@ -116,7 +122,9 @@ Ouro can accept a fixed `rlt_target_loops` or the learned-exit options
 same checkpoint, task protocol, and generation limits when comparing
 depth and accuracy. Inspect committed depth rather than inferring it
 from the configured cap. [Ouro evaluation recipe](accuracy.md) ·
-[Ouro KV backfill](kv-cache.md#ouro-early-exit)
+[Ouro KV backfill](kv-cache.md#ouro-early-exit) ·
+[Ouro CUDA recipe for both sizes and Thinking variants](recipes/ouro-cuda.md) ·
+[Ascend NPU recipe](recipes/ouro-ascend.md)
 
 ## Nemotron-Labs-Dory1.0-4B
 
@@ -196,6 +204,37 @@ verified on pinned `vllm==0.35.0rc0`; the archived 3-wave serving benchmark
 table used vLLM dev (`0.35.0rc1.dev316`).
 [Full A100 qualification recipe](recipes/looped-qwen38-27b.md) ·
 [Compatibility](compatibility.md#feature-gates)
+
+## ARLoop (0.6B / 1.2B)
+
+ARLoop repeats a shared physical transformer stack `loop_count` times (`3` by
+default: `18` physical / `54` effective layers on `ARLoop-0.6B`, `24` physical /
+`72` effective layers on `ARLoop-1.2B`/`1.3B`) with sliding-window AttnRes
+depth routing, shared token-dependent value embeddings, adjacent-pair RoPE +
+post-RoPE QK RMSNorm, and per-pass KV caches. `ARLoopConfig` and
+`ARLoopForCausalLM` are registered natively by the RLT plugin, so
+`--trust-remote-code` is not required.
+
+```bash
+vllm-rlt serve /path/to/ARLoop-0.6B --served-model-name arloop --dtype bfloat16 --no-enforce-eager
+```
+
+- **Loop depth:** Fixed configured `loop_count` (`variable_depth=False`,
+  `early_exit=False`, `has_prelude=False`, `has_coda=False`).
+- **Execution & kernels:** Reuses vLLM's `kimi_k3` `attn_res` op on CUDA
+  (`vllm_rlt/models/arloop/attnres.py`, with PyTorch FP32 fallback on CPU),
+  vLLM's `get_rope` + `fused_qk_norm_rope` for `head_dim in (64, 128, 256)`
+  (`1.2B`/`1.3B`) and `rotary_embedding` + `vllm._custom_ops.rms_norm` for
+  other `head_dim` (`0.6B`, `head_dim=96`), `LlamaMLP`, `RMSNorm`,
+  asynchronous terminal-core sampling + decode lookahead, and FULL-decode loop
+  CUDA Graphs (`LoopARLoopModelState`; `PIECEWISE` capture is disabled because
+  the loop model does not use `torch.compile` graph splitting) when
+  `--no-enforce-eager` (or `--compilation-config '{"cudagraph_mode":"FULL"}'`)
+  is passed. Omit `--no-enforce-eager` (or pass `--enforce-eager`) for eager
+  reference runs.
+- **Context length:** Released checkpoints set `max_position_embeddings=4096`.
+- **Parallelism:** Single-GPU (`DP=1`, `PP=1` enforced by `LoopWorker`;
+  validated at `TP=1` on H100).
 
 ## Choosing a Runtime Configuration
 
